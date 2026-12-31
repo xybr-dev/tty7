@@ -686,12 +686,17 @@ impl Tty7App {
         }
     }
 
+    /// Whether there is anything to ask, or to say, about an ssh login.
+    pub(crate) fn ssh_prompt_up(&self) -> bool {
+        self.ssh_prompt.model.is_some() || !self.ssh_prompt.banners.is_empty()
+    }
+
     pub(crate) fn render_ssh_prompt_overlay(
         &self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if self.ssh_prompt.model.is_none() && self.ssh_prompt.banners.is_empty() {
+        if !self.ssh_prompt_up() {
             return None;
         }
         let focused_pane_id = self

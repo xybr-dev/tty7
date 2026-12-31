@@ -49,6 +49,9 @@ fn build(
 /// worktree form, with three fields, is 440.
 const ALERT_W: f32 = 360.;
 
+/// What marks a question as open: it takes the focus, under this context.
+pub(crate) const KEY_CONTEXT: &str = "TextPrompt";
+
 /// A third answer does not fit beside the other two at [`ALERT_W`]: the
 /// update prompt's "Update and relaunch / Install on Next Launch / Later"
 /// needs about 400 of button row, and the card clipped it.
@@ -228,6 +231,7 @@ impl Render for TextPrompt {
 
         div()
             .id("text-prompt")
+            .key_context(KEY_CONTEXT)
             .track_focus(&self.focus)
             .size_full()
             .font_family(font_family)

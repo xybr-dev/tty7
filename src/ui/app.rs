@@ -9685,6 +9685,33 @@ impl ForwardRoute {
     }
 }
 
+impl Tty7App {
+    /// Whether anything may be over a page, which must then take no input: a
+    /// page is a child window and gets the mouse even where the app has drawn
+    /// over it.
+    pub(crate) fn page_input_blocked(&self, window: &mut Window, cx: &mut App) -> bool {
+        use gpui_component::WindowExt as _;
+        menu_or_prompt_open(&window.context_stack())
+            // The palette and search, the switcher, settings in this window.
+            || self.search.is_some()
+            || self.switcher.is_some()
+            || (self.settings.is_some() && self.settings_window.is_none())
+            || self.worktree_prompt.is_some()
+            || self.ssh_prompt_up()
+            || window.has_active_dialog(cx)
+            || window.has_active_sheet(cx)
+            || !window.notifications(cx).is_empty()
+            || self.editor_popover_open()
+            // Drags, which would stall with the pointer over the page.
+            || cx.has_active_drag()
+            || self.reorder.borrow().is_some()
+            || self.pane_drag.borrow().is_some()
+            || self.sidebar_dragging.get()
+            || self.right_panel_dragging.get()
+            || self.document_dragging.get()
+    }
+}
+
 impl Render for Tty7App {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
@@ -9911,6 +9938,15 @@ impl Render for Tty7App {
         } else {
             crate::ui::document_column::DocumentChrome::DockHoisted
         };
+        // Docked, the diff view and the editor share one column; filling, the
+        // diff view may be drawn over the editor, and over its page.
+        self.web_begin_frame(
+            document_dock_px.is_none()
+                && self
+                    .tabs
+                    .get(self.active)
+                    .is_some_and(|t| t.overlay_top == OverlayTop::Diff && t.diff_overlay.is_some()),
+        );
         let document_header = document_dock_px
             .is_some()
             .then(|| self.render_document_header(document_chrome, window, cx))
@@ -9942,6 +9978,10 @@ impl Render for Tty7App {
                 {
                     pair.reverse();
                 }
+                // Under the editor, the diff view would paint in the page.
+                if self.page_gaps().is_some() {
+                    pair.retain(|(top, _)| *top != OverlayTop::Diff);
+                }
                 (
                     pair.into_iter()
                         .filter_map(|(_, el)| el)
@@ -9953,6 +9993,14 @@ impl Render for Tty7App {
         let document_px = document_column
             .as_ref()
             .map_or(0., |_| document_dock_px.unwrap_or_default());
+
+        // The terminals under a filling editor would show in the page's gap.
+        // Hidden, not dropped: they keep their size.
+        let page = self.page_gaps();
+        let body_area = body_area.when(page.is_some() && document_dock_px.is_none(), |d| {
+            d.invisible()
+        });
+        crate::ui::theme::set_page_on_screen(window, page.is_some(), cx);
 
         let right_panel = self.render_right_panel(window, cx);
         // A docked document takes the same fork the right panel does: on
@@ -10084,7 +10132,12 @@ impl Render for Tty7App {
             .into_any_element();
 
         let window_bg = crate::ui::theme::workspace_background(cx);
-        let bg_image = window_background_image_layer(cx);
+        // A picture cannot be cut around a page, so the theme's is left out
+        // while one is on screen.
+        let bg_image = match page {
+            Some(_) => None,
+            None => window_background_image_layer(cx),
+        };
         let settings_bg = crate::ui::theme::overlay_background(cx);
 
         let settings_overlay =
@@ -10108,7 +10161,12 @@ impl Render for Tty7App {
                 .size_full()
                 .flex()
                 .flex_col()
-                .bg(window_bg)
+                .map(|root| match page {
+                    Some(gaps) => root.child(crate::ui::code_editor::web::around_pages(
+                        window_bg, gaps,
+                    )),
+                    None => root.bg(window_bg),
+                })
                 .text_color(cx.theme().foreground)
                 .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
                 // The other half of ⌘W on the home page: see `close_active`.
@@ -10606,12 +10664,20 @@ impl Render for Tty7App {
                 .when_some(self.search.clone(), |this, search| this.child(search))
                 .children(gpui_component::Root::render_notification_layer(window, cx));
         let root = Self::with_editor_text_commands(root, cx);
+        self.web_end_frame(window, cx);
 
         if let Some(start) = prof {
             crate::ui::perf::record("window", start.elapsed());
         }
         root
     }
+}
+
+/// Whether a menu has the focus, by the key contexts down to it.
+fn menu_or_prompt_open(contexts: &[gpui::KeyContext]) -> bool {
+    contexts
+        .iter()
+        .any(|c| c.contains("PopupMenu") || c.contains(crate::ui::prompt::KEY_CONTEXT))
 }
 
 /// Orders tab indices most-recently-used first from their `last_used` stamps.

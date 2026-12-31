@@ -180,6 +180,11 @@ impl Tty7App {
         (rows, hidden)
     }
 
+    /// The one popover of the editor's own that reaches over the text.
+    pub(crate) fn editor_popover_open(&self) -> bool {
+        self.editor.strip_picker.is_some()
+    }
+
     pub(super) fn editor_toggle_strip_picker(
         &mut self,
         window: &mut Window,

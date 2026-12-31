@@ -1211,6 +1211,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
             "Larger than {limit} MB — fetch it with scp or rsync instead."
         }
         L10nKey::FileTreeContextOpen => "Open",
+        L10nKey::FileTreeContextOpenAsPage => "Open as Page",
         L10nKey::FileTreeContextCdHere => "cd Here",
         L10nKey::FileTreeContextPinAsGroup => "Pin as Group",
         L10nKey::FileTreeContextInsertPath => "Insert Path in Terminal",
@@ -1268,6 +1269,8 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::EditorSelections => "({n} selections)",
         L10nKey::EditorEdit => "Edit",
         L10nKey::EditorPreview => "Preview",
+        L10nKey::EditorPageFailed => "Couldn't show this page: {e}",
+        L10nKey::EditorPageClosed => "The page stopped working",
         L10nKey::EditorImageFailed => "This picture couldn't be loaded",
         L10nKey::EditorImageZoomIn => "Zoom In",
         L10nKey::EditorImageZoomOut => "Zoom Out",

@@ -431,7 +431,7 @@ impl Tty7App {
         let Some(f) = self.buffer(id) else {
             return;
         };
-        if f.untitled.is_some() || f.gutter.fetching {
+        if f.untitled.is_some() || f.media.is_some() || f.gutter.fetching {
             return;
         }
         let host = f.host.clone();

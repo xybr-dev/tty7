@@ -308,7 +308,7 @@ impl Tty7App {
 
     /// Where the caret is in the buffer in front, if there is one.
     fn nav_here(&self, cx: &gpui::App) -> Option<Sample> {
-        let f = self.active_buffer()?;
+        let f = self.active_buffer().filter(|f| f.media.is_none())?;
         let state = f.input.read(cx);
         Some(Sample {
             at: NavLocation {
@@ -540,7 +540,7 @@ impl Tty7App {
             }
             self.close_search(window, cx);
         }
-        let Some(f) = self.active_buffer() else {
+        let Some(f) = self.active_buffer().filter(|f| f.media.is_none()) else {
             return;
         };
         let id = f.id();
@@ -581,7 +581,7 @@ impl Tty7App {
     /// Symbols with a file in front.
     pub(crate) fn editor_search_tabs(&self) -> Vec<SearchTab> {
         let mut tabs = vec![SearchTab::Files];
-        if self.active_buffer().is_some() {
+        if self.active_buffer().is_some_and(|f| f.media.is_none()) {
             tabs.push(SearchTab::Symbols);
         }
         tabs
@@ -674,6 +674,7 @@ impl Tty7App {
         if !self.code_panel_visible() || self.active_buffer().is_none() {
             return Vec::new();
         }
+        let text = self.editor_can_dispatch();
         [
             (L10nKey::CmdEditorGoToSymbol, CommandKind::EditorGoToSymbol),
             (L10nKey::CmdEditorGoBack, CommandKind::EditorNavigateBack),
@@ -684,6 +685,8 @@ impl Tty7App {
             (L10nKey::CmdEditorSplitRight, CommandKind::EditorSplitRight),
         ]
         .into_iter()
+        // A picture has no symbols to go to.
+        .filter(|(_, kind)| text || !matches!(kind, CommandKind::EditorGoToSymbol))
         .map(|(key, kind)| Item::localized(key, kind).in_group(CommandGroup::View))
         .collect()
     }

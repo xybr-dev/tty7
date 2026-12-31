@@ -22,7 +22,6 @@
 //!
 //! A group whose last file closes goes away, and the split with it.
 
-use gpui::Focusable as _;
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, MouseButton, SharedString, Window, div, px};
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
@@ -311,12 +310,9 @@ impl Tty7App {
         if self.tab_code().and_then(TabCode::active_id) == Some(other) {
             return;
         }
-        let focused = self.buffer(other).is_some_and(|f| {
-            f.input
-                .read(cx)
-                .focus_handle(cx)
-                .contains_focused(window, cx)
-        });
+        let focused = self
+            .buffer(other)
+            .is_some_and(|f| f.focus_handle(cx).contains_focused(window, cx));
         if focused && let Some(code) = self.tab_code_mut() {
             code.swap_focus();
             cx.notify();

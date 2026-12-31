@@ -1562,8 +1562,8 @@ impl Tty7App {
                         t(L10nKey::PanelOpenInBrowser),
                         cx,
                     )
-                    .on_click(cx.listener(move |this, _, _window, cx| {
-                        this.open_pane_port(port, far_host, direct.clone(), cx)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_pane_port(port, far_host, direct.clone(), window, cx)
                     })),
                 );
             }
@@ -1741,12 +1741,16 @@ impl Tty7App {
         port: u16,
         far_host: &'static str,
         direct_authority: String,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         use crate::terminal::view::PortRoute;
         match self.right_panel.port_route {
             PortRoute::Blocked => {}
-            PortRoute::Direct => cx.open_url(&format!("http://{direct_authority}")),
+            PortRoute::Direct => {
+                let url = format!("http://{direct_authority}");
+                self.open_web_link(&url, false, window, cx)
+            }
             PortRoute::Forward => {
                 if let Some(f) = self
                     .loopback_panel
@@ -1754,14 +1758,15 @@ impl Tty7App {
                     .iter()
                     .find(|m| forwards_port(m, port))
                 {
-                    cx.open_url(&format!("http://127.0.0.1:{}", f.bind_port));
+                    let url = format!("http://127.0.0.1:{}", f.bind_port);
+                    self.open_web_link(&url, true, window, cx);
                     return;
                 }
                 let Some(route) = self.right_panel.procs_forwards.clone() else {
                     return;
                 };
                 let owner = route.owner_key();
-                cx.spawn(async move |this, cx| {
+                cx.spawn_in(window, async move |this, cx| {
                     let built = cx
                         .background_executor()
                         .spawn(async move { route.ensure_loopback(far_host, port) })
@@ -1778,7 +1783,8 @@ impl Tty7App {
                             if let Some(d) = app.right_panel.auto_dismissed.get_mut(&owner) {
                                 d.remove(&port);
                             }
-                            cx.open_url(&format!("http://127.0.0.1:{}", f.local_port));
+                            let url = format!("http://127.0.0.1:{}", f.local_port);
+                            app.open_web_link(&url, true, window, cx);
                             if let Some(pane_id) = app.right_panel.procs_pane {
                                 app.refresh_managed_forwards(pane_id, cx);
                             }

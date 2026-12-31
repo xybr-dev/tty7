@@ -3500,6 +3500,14 @@ impl Tty7App {
         self.update_config(cx, |cfg| cfg.link_file_open = Some(mode));
     }
 
+    pub(crate) fn set_link_url_open(
+        &mut self,
+        mode: crate::core::config::LinkUrlOpen,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_config(cx, |cfg| cfg.link_url_open = mode);
+    }
+
     pub(crate) fn set_ssh_loopback_forward(&mut self, on: bool, cx: &mut Context<Self>) {
         self.update_config(cx, |cfg| cfg.ssh_loopback_forward = on);
     }
@@ -6728,6 +6736,12 @@ impl Tty7App {
 
         // The editor's navigation, while there is a file in front of it.
         actions.extend(self.editor_palette_items());
+        if crate::ui::code_editor::web::available() {
+            actions.push(Item::localized(
+                L10nKey::ClearWebData,
+                crate::ui::search::CommandKind::ClearWebData,
+            ));
+        }
 
         // Groups are something the sidebar draws, so they are offered only
         // while the tabs are in it. Opening a folder as a group asks the
@@ -7246,6 +7260,7 @@ impl Tty7App {
             EditorGoToSymbol => self.editor_go_to_symbol(window, cx),
             EditorNavigateBack => self.editor_navigate(false, window, cx),
             EditorNavigateForward => self.editor_navigate(true, window, cx),
+            ClearWebData => self.clear_web_data(window, cx),
             EditorSplitRight => {
                 self.editor_split(window, cx);
             }
@@ -7566,6 +7581,9 @@ impl Tty7App {
             ),
             L10nKey::OpenFilesWith => {
                 self.update_config(cx, |cfg| cfg.link_file_open = defaults.link_file_open);
+            }
+            L10nKey::OpenLinksWith => {
+                self.update_config(cx, |cfg| cfg.link_url_open = defaults.link_url_open);
             }
             L10nKey::SettingsProgram => {
                 self.update_config(cx, |cfg| cfg.shell = defaults.shell.clone())
@@ -11387,7 +11405,7 @@ fn kill_pane_off_thread(route: crate::terminal::PaneRoute, pane_id: u64, cx: &mu
 /// Routes the file links clicked in a pane to whatever the app opens files
 /// with. Every pane needs this, however it was spawned — a link in an SSH pane
 /// is the same click as a link in a local one.
-fn watch_open_file_requests(
+pub(crate) fn watch_open_file_requests(
     view: &Entity<TerminalView>,
     window: &mut Window,
     cx: &mut Context<Tty7App>,
@@ -11397,6 +11415,19 @@ fn watch_open_file_requests(
         window,
         |app, _view, ev: &crate::terminal::view::OpenFileRequested, window, cx| {
             app.open_linked_file(&ev.path, ev.line, ev.column, ev.is_dir, window, cx);
+        },
+    )
+    .detach();
+    cx.subscribe_in(
+        view,
+        window,
+        |app, _view, ev: &crate::terminal::view::PageRequested, window, cx| match ev {
+            crate::terminal::view::PageRequested::Web { url, forwarded } => {
+                app.open_web_link(url, *forwarded, window, cx)
+            }
+            crate::terminal::view::PageRequested::File(path) => {
+                app.open_page_in_editor(path, window, cx)
+            }
         },
     )
     .detach();

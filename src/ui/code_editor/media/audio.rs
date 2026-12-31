@@ -978,6 +978,7 @@ mod tests {
             active: 0,
             visible: true,
             split: None,
+            web: Vec::new(),
         };
         vcx.update(|_, cx| crate::ui::editor_session::put(cx, tab, state));
         app.update_in(&mut vcx, |app, window, cx| {
@@ -1021,6 +1022,7 @@ mod tests {
             active: 1,
             visible: true,
             split: None,
+            web: Vec::new(),
         };
         app.update_in(&mut vcx, |app, window, cx| {
             app.editor_close_file(0, window, cx)

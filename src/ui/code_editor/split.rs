@@ -703,6 +703,7 @@ mod gpui_tests {
                 active: 0,
                 focused: true,
             }),
+            web: Vec::new(),
         };
         // The second tab was split when the window last closed.
         let tab = app.read_with(&vcx, |app, _| app.tabs[1].tree_id.get());
@@ -756,6 +757,7 @@ mod gpui_tests {
                 active: 0,
                 focused: true,
             }),
+            web: Vec::new(),
         };
         let tab = app.read_with(&vcx, |app, _| app.tabs[0].tree_id.get());
         vcx.update(|_, cx| editor_session::put(cx, tab, state.clone()));
@@ -858,6 +860,7 @@ mod gpui_tests {
                 active: 0,
                 focused: false,
             }),
+            web: Vec::new(),
         };
         let tab = app.read_with(&vcx, |app, _| app.tabs[0].tree_id.get());
         vcx.update(|_, cx| editor_session::put(cx, tab, state));

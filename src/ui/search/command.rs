@@ -132,6 +132,7 @@ pub enum CommandKind {
     EditorNavigateBack,
     EditorNavigateForward,
     EditorSplitRight,
+    ClearWebData,
     /// A Go to Symbol row: this 0-based place in the file in front.
     GoToSymbol {
         line: u32,
@@ -288,6 +289,7 @@ impl CommandKind {
             EditorNavigateBack => "editor-go-back",
             EditorNavigateForward => "editor-go-forward",
             EditorSplitRight => "editor-split-right",
+            ClearWebData => "clear-web-data",
             RestartSshSession => "ssh-reconnect",
             ScmCommit => "git-commit",
             ScmStageAll => "git-stage-all",
@@ -477,7 +479,8 @@ impl CommandKind {
             | SaveSshSessionAsHost
             | QuickConnect(_)
             | SaveQuickConnect(_)
-            | LaunchAgent(_) => return None,
+            | LaunchAgent(_)
+            | ClearWebData => return None,
         };
         crate::ui::keymap::effective_key(action, cx)
     }

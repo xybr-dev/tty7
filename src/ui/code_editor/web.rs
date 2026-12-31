@@ -1,5 +1,5 @@
-//! HTML files shown as pages, in a WebView2 child of the window (`webview2`;
-//! a stand-in that offers nothing everywhere else).
+//! HTML files shown as pages and web tabs, in a WebView2 child of the window
+//! (`webview2`; a stand-in that offers nothing everywhere else).
 //!
 //! GPUI's DirectComposition surface is topmost: it covers child windows. So a
 //! page is seen only where GPUI paints **nothing**, and whatever GPUI does
@@ -10,7 +10,10 @@
 //! the child window still takes the mouse under anything drawn over it, so it
 //! is disabled while something is (`Tty7App::page_input_blocked`).
 //!
-//! The buffer stays an ordinary text buffer. Nothing here writes a file.
+//! The buffer stays an ordinary text buffer. Nothing here writes a file. A web
+//! tab is a buffer with no file and an empty, undrawn text (`WebTab`).
+
+pub(crate) mod address;
 
 #[cfg_attr(windows, path = "web/webview2.rs")]
 #[cfg_attr(not(windows), path = "web/no_webview.rs")]
@@ -25,11 +28,16 @@ use gpui::{
     AnyElement, App, Background, Bounds, ContentMask, Context, Pixels, SharedString, Window,
     canvas, div, fill, point, px,
 };
-use gpui_component::button::Button;
-use gpui_component::{ActiveTheme as _, v_flex};
-use tty7_core::host::HostId;
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::{
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex,
+    v_flex,
+};
+use tty7_core::host::local::LocalHost;
+use tty7_core::host::{HostId, SharedHost};
 
 use super::{BufferId, OpenFile, open_in_browser};
+use crate::core::config::{Config, LinkUrlOpen};
 use crate::ui::app::Tty7App;
 use crate::ui::i18n::{L10nKey, t, t_fmt};
 
@@ -50,6 +58,70 @@ pub(crate) fn page_offered(host: HostId, path: &Path) -> bool {
     host.is_local() && is_html(path) && platform::available()
 }
 
+/// Whether web tabs can be had at all.
+pub(crate) fn available() -> bool {
+    platform::available()
+}
+
+/// One web tab: what its page last said of itself.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct WebTab {
+    /// The address the page is at, or until it has one, the one asked for.
+    pub(crate) url: String,
+    title: String,
+    /// Whether `url` came from the page; nothing else is shown as its address.
+    committed: bool,
+    /// The origin of a forwarded loopback port, which means nothing after the
+    /// forward is gone.
+    forwarded: Option<String>,
+    /// Opened by another page, and so may close itself.
+    by_page: bool,
+    opener: Option<BufferId>,
+    loading: bool,
+    back: bool,
+    forward: bool,
+}
+
+impl WebTab {
+    pub(super) fn new(url: String) -> Self {
+        Self {
+            url,
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn label(&self) -> SharedString {
+        if !self.title.is_empty() {
+            return self.title.clone().into();
+        }
+        let shown = address::display(&self.url);
+        address::clean_title(&shown.host).into()
+    }
+
+    /// The address to reopen after a restart, if it is worth keeping.
+    pub(super) fn recorded(&self) -> Option<String> {
+        let gone = self
+            .forwarded
+            .as_ref()
+            .is_some_and(|origin| *origin == address::origin(&self.url));
+        (!self.by_page && !gone && address::accept(&self.url).is_some())
+            .then(|| address::without_userinfo(&self.url))
+    }
+}
+
+/// What a page is made to show.
+pub(super) enum Show {
+    File {
+        host: SharedHost,
+        site: platform::Site,
+    },
+    Web {
+        url: String,
+        /// The window a page is waiting for, when it was one that asked.
+        popup: Option<platform::Popup>,
+    },
+}
+
 /// What the webview has to tell the app. Sent through a channel: its callbacks
 /// can run in the middle of one of our own calls into it.
 #[allow(dead_code)] // made by the webview, never by its stand-in
@@ -61,6 +133,19 @@ pub(super) enum Event {
     Gone(BufferId),
     /// A link the user clicked, to somewhere a browser should go.
     Browse(String),
+    /// A web page's committed address, title, history and loading.
+    Source(BufferId, String),
+    Title(BufferId, String),
+    History(BufferId, bool, bool),
+    Loading(BufferId, bool),
+    /// A web page asked for a window.
+    Popup(BufferId, String, platform::Popup),
+    /// A web page called `window.close()`.
+    Close(BufferId),
+    /// A download was refused.
+    Download,
+    /// Browsing data was cleared, or could not be.
+    Cleared(bool),
 }
 
 enum State {
@@ -91,6 +176,8 @@ pub(super) struct WebPages {
     /// The page that has the keyboard.
     keyboard: Option<BufferId>,
     clock: u64,
+    /// Windows that pages asked for, until their tab is first drawn.
+    popups: Vec<(BufferId, platform::Popup)>,
     events: smol::channel::Sender<Event>,
 }
 
@@ -115,6 +202,7 @@ impl WebPages {
             covered: Cell::new(false),
             keyboard: None,
             clock: 0,
+            popups: Vec::new(),
             events: tx,
         }
     }
@@ -146,6 +234,7 @@ impl WebPages {
     pub(super) fn remove(&mut self, id: BufferId) {
         self.release_keyboard(id);
         self.pages.retain(|p| p.id != id);
+        self.popups.retain(|(for_id, _)| *for_id != id);
     }
 
     /// The file on disk changed: show it as it is now.
@@ -215,7 +304,12 @@ pub(crate) fn bg_around_pages<E: Styled + ParentElement>(
 
 impl OpenFile {
     pub(super) fn offers_page(&self) -> bool {
-        self.untitled.is_none() && self.media.is_none() && page_offered(self.host.id(), &self.path)
+        self.is_file() && self.media.is_none() && page_offered(self.host.id(), &self.path)
+    }
+
+    /// Whether a page is what the pane shows: a web tab, or a file previewed.
+    pub(super) fn is_page(&self) -> bool {
+        self.web.is_some() || (self.preview && self.offers_page())
     }
 }
 
@@ -263,7 +357,23 @@ impl Tty7App {
         let pane = div()
             .id(("editor-page", slot))
             .size_full()
-            .track_focus(&f.focus_handle(cx));
+            .track_focus(&f.focus_handle(cx))
+            .when(f.web.is_some(), |pane| {
+                pane.on_key_down(cx.listener(move |this, ev: &gpui::KeyDownEvent, _, cx| {
+                    let keys = &ev.keystroke;
+                    let key = match keys.key.as_str() {
+                        "f5" => 0x74,
+                        "r" => 0x52,
+                        _ => return,
+                    };
+                    let held = keys.modifiers;
+                    let command = address::page_command(key, held.control, held.shift, held.alt);
+                    if let Some(command) = command {
+                        cx.stop_propagation();
+                        this.editor_web_command(id, command, cx);
+                    }
+                }))
+            });
         let web = &self.editor.web;
         if web.covered.get() {
             return pane.into_any_element();
@@ -306,6 +416,7 @@ impl Tty7App {
             }
             Some(State::Failed(why)) => {
                 let path = f.path.clone();
+                let url = f.web.as_ref().map(|w| address::without_userinfo(&w.url));
                 pane.child(
                     v_flex()
                         .size_full()
@@ -322,8 +433,9 @@ impl Tty7App {
                         .child(
                             Button::new(("editor-page-browser", slot))
                                 .label(t(L10nKey::PanelOpenInBrowser))
-                                .on_click(cx.listener(move |_, _, window, cx| {
-                                    Self::open_with(&path, open_in_browser, window, cx)
+                                .on_click(cx.listener(move |_, _, window, cx| match &url {
+                                    Some(url) => cx.open_url(url),
+                                    None => Self::open_with(&path, open_in_browser, window, cx),
                                 })),
                         ),
                 )
@@ -345,7 +457,7 @@ impl Tty7App {
             .filter(|p| {
                 !self
                     .buffer(p.id)
-                    .is_some_and(|f| f.preview && f.offers_page() && f.path == p.path)
+                    .is_some_and(|f| f.is_page() && f.path == p.path)
             })
             .map(|p| p.id)
             .collect();
@@ -359,11 +471,10 @@ impl Tty7App {
                 page.seen = seen;
                 continue;
             }
-            let Some((host, path)) = self
-                .buffer(id)
-                .filter(|f| f.preview && f.offers_page())
-                .map(|f| (f.host.clone(), f.path.clone()))
-            else {
+            let Some((host, path, url)) = self.buffer(id).filter(|f| f.is_page()).map(|f| {
+                let url = f.web.as_ref().map(|w| w.url.clone());
+                (f.host.clone(), f.path.clone(), url)
+            }) else {
                 continue;
             };
             self.editor.web.pages.push(Page {
@@ -375,6 +486,11 @@ impl Tty7App {
                 #[cfg(test)]
                 reloads: 0,
             });
+            let popups = &mut self.editor.web.popups;
+            let popup = popups
+                .iter()
+                .position(|(for_id, _)| *for_id == id)
+                .map(|at| popups.swap_remove(at).1);
             let events = self.editor.web.events.clone();
             let parent = platform::parent(window);
             // Not inside an update: creating a webview runs the message loop,
@@ -382,10 +498,16 @@ impl Tty7App {
             cx.spawn(async move |app, cx| {
                 let opened = async {
                     let parent = parent?;
-                    let site = {
-                        let host = host.clone();
-                        cx.background_spawn(async move { platform::locate(&*host, &path) })
-                            .await?
+                    let show = match url {
+                        Some(url) => Show::Web { url, popup },
+                        None => {
+                            let site = {
+                                let host = host.clone();
+                                cx.background_spawn(async move { platform::locate(&*host, &path) })
+                                    .await?
+                            };
+                            Show::File { host, site }
+                        }
                     };
                     // Before the costly part: it may be unwanted by now.
                     let wanted = app.update(cx, |app, _| {
@@ -394,7 +516,7 @@ impl Tty7App {
                     if !wanted.unwrap_or(false) {
                         return Err("no longer wanted".into());
                     }
-                    platform::open(parent, id, host, site, events).await
+                    platform::open(parent, id, show, events).await
                 }
                 .await;
                 let _ = app.update(cx, |app, cx| {
@@ -487,7 +609,294 @@ impl Tty7App {
                 cx.notify();
             }
             Event::Browse(url) => cx.open_url(&url),
+            Event::Source(id, url) => self.editor_web_update(id, cx, |tab| {
+                tab.url = url;
+                tab.committed = true;
+            }),
+            Event::Title(id, title) => self.editor_web_update(id, cx, |tab| {
+                tab.title = address::clean_title(&title);
+            }),
+            Event::History(id, back, forward) => self.editor_web_update(id, cx, |tab| {
+                (tab.back, tab.forward) = (back, forward);
+            }),
+            Event::Loading(id, loading) => self.editor_web_update(id, cx, |tab| {
+                tab.loading = loading;
+            }),
+            Event::Popup(opener, url, popup) => {
+                self.editor_web_popup(opener, url, popup, window, cx)
+            }
+            Event::Close(id) => self.editor_web_close(id, window, cx),
+            Event::Download => {
+                window.push_notification(t(L10nKey::WebDownloadRefused), cx);
+            }
+            Event::Cleared(done) => {
+                let key = match done {
+                    true => L10nKey::WebDataCleared,
+                    false => L10nKey::WebDataNotCleared,
+                };
+                window.push_notification(t(key), cx);
+            }
         }
+    }
+
+    fn editor_web_update(
+        &mut self,
+        id: BufferId,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut WebTab),
+    ) {
+        if let Some(tab) = self.buffer_mut(id).and_then(|f| f.web.as_mut()) {
+            change(tab);
+            cx.notify();
+        }
+    }
+
+    /// A buffer for a web page: no file, and a text that is never drawn.
+    pub(super) fn editor_new_web_buffer(
+        &mut self,
+        tab: WebTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> BufferId {
+        let id = self.editor_new_buffer(
+            LocalHost::shared(),
+            PathBuf::new(),
+            None,
+            String::new(),
+            Default::default(),
+            Default::default(),
+            super::editor_text::detect_indent("", "text"),
+            None,
+            window,
+            cx,
+        );
+        if let Some(f) = self.buffer_mut(id) {
+            f.web = Some(tab);
+        }
+        id
+    }
+
+    /// Opens a link that was clicked: in a web tab, or in the default browser
+    /// where the setting or the platform says so. `forwarded` for a loopback
+    /// port that is reached through a forward.
+    pub(crate) fn open_web_link(
+        &mut self,
+        url: &str,
+        forwarded: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // What a terminal prints is not to be trusted.
+        let Some(url) = address::accept(url) else {
+            log::warn!("editor: not opening an address that is too long or malformed");
+            return;
+        };
+        if cx.global::<Config>().link_url_open == LinkUrlOpen::Browser || !available() {
+            cx.open_url(&url);
+            return;
+        }
+        let Some(tab) = self.tabs.get(self.active).map(|t| t.tree_id.get()) else {
+            return;
+        };
+        self.raise_code_overlay();
+        let open = self.tab_code().and_then(|code| {
+            code.all_files().into_iter().find(|id| {
+                self.buffer(*id)
+                    .and_then(|f| f.web.as_ref())
+                    .is_some_and(|w| address::same(&w.url, &url))
+            })
+        });
+        let id = match open {
+            Some(id) => {
+                // Where it is, if that is the other group of a split.
+                if let Some(code) = self.tab_code_mut()
+                    && !code.files.contains(&id)
+                {
+                    code.swap_focus();
+                }
+                id
+            }
+            None => {
+                let mut web = WebTab::new(url.clone());
+                web.forwarded = forwarded.then(|| address::origin(&url));
+                self.editor_new_web_buffer(web, window, cx)
+            }
+        };
+        self.editor_show_in_tab(tab, id, true, window, cx);
+    }
+
+    fn editor_web_popup(
+        &mut self,
+        opener: BufferId,
+        url: String,
+        popup: platform::Popup,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let shows = |code: Option<&super::TabCode>| code.is_some_and(|c| c.shows(opener));
+        let tab = match shows(self.tab_code()) {
+            true => self.tabs.get(self.active),
+            false => self.tabs.iter().find(|t| shows(t.code.as_deref())),
+        };
+        // Dropping the popup tells the page it gets no window.
+        let Some(tab) = tab.map(|t| t.tree_id.get()) else {
+            return;
+        };
+        let mut web = WebTab::new(url);
+        web.by_page = true;
+        web.opener = Some(opener);
+        let id = self.editor_new_web_buffer(web, window, cx);
+        self.editor.web.popups.push((id, popup));
+        self.editor_show_in_tab(tab, id, true, window, cx);
+    }
+
+    /// `window.close()`: a window a page opened closes with its tab, and the
+    /// page that opened it comes back.
+    fn editor_web_close(&mut self, id: BufferId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.buffer(id).and_then(|f| f.web.as_ref()) else {
+            return;
+        };
+        if !tab.by_page {
+            // The webview has destroyed its window all the same.
+            self.editor_web_event(Event::Gone(id), window, cx);
+            return;
+        }
+        let opener = tab.opener;
+        let was_front = self.tab_code().and_then(super::TabCode::active_id) == Some(id);
+        self.editor_drop_buffer(id, cx);
+        if let Some(code) = self.tab_code_mut()
+            && was_front
+            && let Some(at) = code.files.iter().position(|f| Some(*f) == opener)
+        {
+            code.active = at;
+            self.focus_editor(window, cx);
+        }
+    }
+
+    pub(super) fn editor_web_command(
+        &mut self,
+        id: BufferId,
+        command: address::PageCommand,
+        cx: &mut Context<Self>,
+    ) {
+        match self.editor.web.live(id) {
+            Some(view) => view.command(command),
+            // A page that failed is made again.
+            None if command == address::PageCommand::Reload => {
+                self.editor.web.remove(id);
+                cx.notify();
+            }
+            None => {}
+        }
+    }
+
+    /// "Clear Web Tab Data". It takes a page of that profile to clear it.
+    pub(crate) fn clear_web_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let web = self
+            .editor
+            .buffers
+            .iter()
+            .filter(|f| f.web.is_some())
+            .find_map(|f| self.editor.web.live(f.id()));
+        let events = self.editor.web.events.clone();
+        if !web.is_some_and(|view| view.clear_data(events)) {
+            window.push_notification(t(L10nKey::WebDataNeedsTab), cx);
+        }
+    }
+
+    /// The row over a web page: where it is, and the ways around it.
+    pub(super) fn render_web_header(
+        &self,
+        f: &OpenFile,
+        slot: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use address::PageCommand;
+        let id = f.id();
+        let tab = f.web.clone().unwrap_or_default();
+        let theme = cx.theme();
+        let (fg, muted, warning) = (theme.foreground, theme.muted_foreground, theme.warning);
+        let shown = tab.committed.then(|| address::display(&tab.url));
+        let button = |name: &'static str, icon: IconName, tip: L10nKey| {
+            Button::new((name, slot))
+                .ghost()
+                .xsmall()
+                .icon(Icon::new(icon))
+                .tooltip(t(tip))
+        };
+        let command = |button: Button, command: PageCommand, cx: &mut Context<Self>| {
+            button.on_click(cx.listener(move |this, _, _, cx| {
+                this.editor_web_command(id, command, cx);
+            }))
+        };
+        let back = button("web-back", IconName::ArrowLeft, L10nKey::WebBack).disabled(!tab.back);
+        let forward =
+            button("web-forward", IconName::ArrowRight, L10nKey::WebForward).disabled(!tab.forward);
+        let reload = match tab.loading {
+            true => command(
+                button("web-stop", IconName::Close, L10nKey::WebStop),
+                PageCommand::Stop,
+                cx,
+            ),
+            false => command(
+                button("web-reload", IconName::Redo, L10nKey::Reload),
+                PageCommand::Reload,
+                cx,
+            ),
+        };
+        let url = address::without_userinfo(&tab.url);
+        let (copied, opened) = (url.clone(), url);
+        h_flex()
+            .id(("web-header", slot))
+            .flex_none()
+            .w_full()
+            .items_center()
+            .gap_1()
+            .px(px(crate::ui::app::CONTENT_INSET))
+            .py(px(2.))
+            .text_size(gpui::rems(12. / 16.))
+            .child(command(back, PageCommand::Back, cx))
+            .child(command(forward, PageCommand::Forward, cx))
+            .child(reload)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .px_1()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_color(muted)
+                    .when_some(shown, |row, shown| {
+                        row.when(shown.insecure, |row| {
+                            row.child(
+                                div()
+                                    .flex_none()
+                                    .mr_2()
+                                    .text_color(warning)
+                                    .child(t(L10nKey::WebNotSecure)),
+                            )
+                        })
+                        .child(div().flex_none().child(shown.scheme))
+                        .child(div().flex_none().text_color(fg).child(shown.host))
+                        .child(div().min_w_0().truncate().child(shown.rest))
+                    }),
+            )
+            .child(
+                button("web-copy", IconName::Copy, L10nKey::WebCopyAddress).on_click(
+                    move |_, _, cx| {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(copied.clone()))
+                    },
+                ),
+            )
+            .child(
+                button(
+                    "web-browser",
+                    IconName::ExternalLink,
+                    L10nKey::PanelOpenInBrowser,
+                )
+                .on_click(move |_, _, cx| cx.open_url(&opened)),
+            )
+            .into_any_element()
     }
 
     /// Shows the file in `id` as its page.

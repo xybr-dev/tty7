@@ -14,9 +14,9 @@ use std::cell::{Cell, RefCell};
 use uuid::Uuid;
 
 use crate::core::config::{
-    BellMode, Config, ConfirmClose, CursorStyle, LinkFileOpen, MouseZoomModifier, NewTabPosition,
-    NotifyMode, PromptCursorStyle, TabBarPosition, UI_FONT_SIZE_DEFAULT, UpdateChannel,
-    WindowBackdrop,
+    BellMode, Config, ConfirmClose, CursorStyle, LinkFileOpen, LinkUrlOpen, MouseZoomModifier,
+    NewTabPosition, NotifyMode, PromptCursorStyle, TabBarPosition, UI_FONT_SIZE_DEFAULT,
+    UpdateChannel, WindowBackdrop,
 };
 use crate::core::keychain::{
     CredentialRef, CredentialStore as _, OsCredentialStore, key_account_from_contents,
@@ -524,6 +524,18 @@ fn settings_search_entries() -> &'static [SearchEntry] {
             title: OpenFilesWith,
             keywords: SettingsSearchOpenFilesWithKeywords,
         },
+        #[cfg(windows)]
+        SearchEntry {
+            section: Terminal,
+            title: OpenLinksWith,
+            keywords: SettingsSearchOpenLinksWithKeywords,
+        },
+        #[cfg(windows)]
+        SearchEntry {
+            section: Terminal,
+            title: ClearWebData,
+            keywords: SettingsSearchClearWebDataKeywords,
+        },
         SearchEntry {
             section: Terminal,
             title: SettingsPromptEditor,
@@ -916,6 +928,7 @@ impl SearchEntry {
             L10nKey::SettingsAppHttpProxy => "http_proxy",
             L10nKey::SettingsOpenFilesCommand => "link_file_command",
             L10nKey::OpenFilesWith => "link_file_open",
+            L10nKey::OpenLinksWith => "link_url_open",
             L10nKey::SettingsInstallCliOnPath => "install_cli_on_path",
             L10nKey::SettingsSearchKeybindingsTitle => "keybindings",
             L10nKey::SettingsHosts => "ssh_profiles",
@@ -993,6 +1006,8 @@ impl SearchEntry {
             L10nKey::DetectUrls => t(L10nKey::SettingsDetectUrlsDesc),
             L10nKey::ForwardSshLoopbackLinks => t(L10nKey::SettingsForwardSshLoopbackLinksDesc),
             L10nKey::OpenFilesWith => t(L10nKey::SettingsOpenFilesModeDesc),
+            L10nKey::OpenLinksWith => t(L10nKey::SettingsOpenLinksDesc),
+            L10nKey::ClearWebData => t(L10nKey::ClearWebDataDesc),
             _ => "",
         }
     }
@@ -1119,6 +1134,7 @@ impl SearchEntry {
                 cfg.link_file_command != defaults.link_file_command
             }
             L10nKey::OpenFilesWith => cfg.link_file_open != defaults.link_file_open,
+            L10nKey::OpenLinksWith => cfg.link_url_open != defaults.link_url_open,
             L10nKey::SettingsSearchKeybindingsTitle => {
                 cfg.keybindings != defaults.keybindings
                     || cfg.keybinding_preset != defaults.keybinding_preset

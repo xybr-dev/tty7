@@ -51,9 +51,9 @@ mod app {
     use std::path::PathBuf;
 
     use gpui::{Entity, TestAppContext, VisualTestContext};
-    use gpui_component::WindowExt as _;
     use tty7_core::host::HostId;
 
+    use super::super::super::media::SaveBytes;
     use super::super::super::{Observed, TabCode};
     use super::super::*;
     use crate::core::config::Config;
@@ -105,6 +105,269 @@ mod app {
 
     fn reloads(app: &Entity<Tty7App>, vcx: &mut VisualTestContext) -> u32 {
         app.read_with(vcx, |app, _| app.editor.web.pages[0].reloads)
+    }
+
+    use super::super::WebTab;
+    use super::super::address::PageCommand;
+    use crate::core::config::LinkUrlOpen;
+    use crate::terminal::view::{OpenFileRequested, TerminalView};
+    use crate::ui::editor_session;
+    use crate::ui::pane::PaneSlot;
+
+    /// The tab's pane, wired to the app the way a spawned one is.
+    fn pane(app: &Entity<Tty7App>, vcx: &mut VisualTestContext) -> Entity<TerminalView> {
+        app.update_in(vcx, |app, window, cx| {
+            let Some(PaneSlot::Ready(view)) = app.tabs[0].pane.leaves().into_iter().next() else {
+                panic!("a ready pane");
+            };
+            crate::ui::app::watch_open_file_requests(&view, window, cx);
+            view
+        })
+    }
+
+    fn click(view: &Entity<TerminalView>, vcx: &mut VisualTestContext, url: &str) {
+        view.update_in(vcx, |view, window, cx| view.open_url(url, window, cx));
+        settle(vcx);
+    }
+
+    /// The addresses in the front group's strip, and which is in front.
+    fn strip(app: &Entity<Tty7App>, vcx: &mut VisualTestContext) -> (Vec<String>, usize) {
+        app.read_with(vcx, |app, _| {
+            let Some(code) = app.tab_code() else {
+                return (Vec::new(), 0);
+            };
+            let urls = code
+                .files
+                .iter()
+                .filter_map(|id| app.buffer(*id))
+                .map(|f| match &f.web {
+                    Some(web) => web.url.clone(),
+                    None => f.path.file_name().unwrap().to_string_lossy().into_owned(),
+                })
+                .collect();
+            (urls, code.active)
+        })
+    }
+
+    fn front_id(app: &Entity<Tty7App>, vcx: &mut VisualTestContext) -> BufferId {
+        app.read_with(vcx, |app, _| app.active_buffer().unwrap().id())
+    }
+
+    #[gpui::test]
+    fn a_web_link_opens_a_tab_and_the_same_address_is_not_opened_twice(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        let view = pane(&app, &mut vcx);
+        click(&view, &mut vcx, "https://a.example/x#one");
+        click(&view, &mut vcx, "http://b.example/");
+        click(&view, &mut vcx, "https://a.example/x#two");
+        assert_eq!(
+            strip(&app, &mut vcx),
+            (
+                vec![
+                    "https://a.example/x#one".to_string(),
+                    "http://b.example/".to_string()
+                ],
+                0
+            )
+        );
+        let id = front_id(&app, &mut vcx);
+        assert!(pages(&app, &mut vcx).contains(&id), "a page is wanted");
+        assert!(vcx.opened_url().is_none(), "no browser");
+        click(&view, &mut vcx, "mailto:a@b.example");
+        assert_eq!(vcx.opened_url().as_deref(), Some("mailto:a@b.example"));
+        assert_eq!(strip(&app, &mut vcx).0.len(), 2);
+    }
+
+    #[gpui::test]
+    fn the_browser_setting_sends_web_links_to_the_browser(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        vcx.update(|_, cx| cx.global_mut::<Config>().link_url_open = LinkUrlOpen::Browser);
+        let view = pane(&app, &mut vcx);
+        click(&view, &mut vcx, "https://a.example/");
+        assert_eq!(vcx.opened_url().as_deref(), Some("https://a.example/"));
+        assert!(strip(&app, &mut vcx).0.is_empty());
+    }
+
+    #[gpui::test]
+    fn a_web_tab_has_no_file_to_save_or_edit_and_closes_with_its_page(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        let view = pane(&app, &mut vcx);
+        click(&view, &mut vcx, "https://a.example/");
+        let id = front_id(&app, &mut vcx);
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.editor_save_active(window, cx);
+            app.editor_save_as_active(window, cx);
+            app.editor_save_file(id, false, true, window, cx);
+        });
+        settle(&mut vcx);
+        app.read_with(&vcx, |app, cx| {
+            let f = app.buffer(id).unwrap();
+            assert!(!f.dirty && !f.saving);
+            assert_eq!(f.label().as_ref(), "a.example");
+            assert!(SaveBytes::of(f, "text", &Default::default()).is_none());
+            assert!(app.editor.bar.is_none(), "no Save As");
+            assert!(app.editor_active_location().is_none());
+            assert!(app.editor_local_file(id).is_none());
+            assert!(!app.editor_can_dispatch(), "no find, no line commands");
+            assert!(app.editor_unsaved().is_empty());
+            assert!(cx.has_global::<Config>());
+        });
+        assert_eq!(pages(&app, &mut vcx), [id]);
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.editor_close_buffer(id, window, cx)
+        });
+        settle(&mut vcx);
+        assert!(pages(&app, &mut vcx).is_empty());
+        assert!(app.read_with(&vcx, |app, _| app.buffer(id).is_none()));
+    }
+
+    #[gpui::test]
+    fn web_tabs_and_file_pages_share_the_one_hidden_page(cx: &mut TestAppContext) {
+        let (_dir, files) = folder(&["a.html"]);
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        let view = pane(&app, &mut vcx);
+        let file = open(&app, &mut vcx, &files[0]);
+        toggle(&app, &mut vcx);
+        click(&view, &mut vcx, "https://a.example/");
+        let first = front_id(&app, &mut vcx);
+        assert_eq!(pages(&app, &mut vcx), [file, first]);
+        click(&view, &mut vcx, "https://b.example/");
+        let second = front_id(&app, &mut vcx);
+        assert_eq!(pages(&app, &mut vcx), [first, second]);
+        // A reload of a page that failed makes it again.
+        app.update(&mut vcx, |app, cx| {
+            app.editor_web_command(second, PageCommand::Reload, cx)
+        });
+        settle(&mut vcx);
+        assert_eq!(pages(&app, &mut vcx), [first, second]);
+    }
+
+    #[gpui::test]
+    fn a_split_keeps_web_tabs_and_an_open_address_is_found_in_the_other_group(
+        cx: &mut TestAppContext,
+    ) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        let view = pane(&app, &mut vcx);
+        click(&view, &mut vcx, "https://a.example/");
+        let a = front_id(&app, &mut vcx);
+        assert!(app.update_in(&mut vcx, |app, window, cx| app.editor_split(window, cx)));
+        click(&view, &mut vcx, "https://b.example/");
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.editor_focus_group(true, window, cx)
+        });
+        settle(&mut vcx);
+        assert_eq!(front_id(&app, &mut vcx), a);
+        click(&view, &mut vcx, "https://b.example/");
+        assert_eq!(strip(&app, &mut vcx).0.len(), 2, "over in the right group");
+        assert_eq!(app.read_with(&vcx, |app, _| app.editor.buffers.len()), 2);
+    }
+
+    #[gpui::test]
+    fn a_window_a_page_opened_closes_itself_and_returns_to_its_opener(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        let view = pane(&app, &mut vcx);
+        click(&view, &mut vcx, "https://a.example/");
+        let opener = front_id(&app, &mut vcx);
+        click(&view, &mut vcx, "https://b.example/");
+        let other = front_id(&app, &mut vcx);
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.editor_activate(0, window, cx);
+            let mut tab = WebTab::new("https://login.example/".into());
+            (tab.by_page, tab.opener) = (true, Some(opener));
+            let popup = app.editor_new_web_buffer(tab, window, cx);
+            let id = app.tabs[0].tree_id.get();
+            app.editor_show_in_tab(id, popup, true, window, cx);
+            app.editor_web_event(Event::Close(popup), window, cx);
+            assert!(app.buffer(popup).is_none());
+            app.editor_web_event(Event::Close(other), window, cx);
+        });
+        settle(&mut vcx);
+        assert_eq!(front_id(&app, &mut vcx), opener);
+        assert!(
+            app.read_with(&vcx, |app, _| app.buffer(other).is_some()),
+            "a tab the user opened stays"
+        );
+    }
+
+    #[gpui::test]
+    fn web_tabs_are_recorded_and_put_back_but_not_forwarded_or_popup_ones(cx: &mut TestAppContext) {
+        let (_dir, files) = folder(&["a.html"]);
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        let view = pane(&app, &mut vcx);
+        click(&view, &mut vcx, "https://me:secret@a.example/");
+        open(&app, &mut vcx, &files[0]);
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.open_web_link("http://127.0.0.1:5000/", true, window, cx);
+            let mut popup = WebTab::new("https://login.example/".into());
+            popup.by_page = true;
+            let popup = app.editor_new_web_buffer(popup, window, cx);
+            let tab = app.tabs[0].tree_id.get();
+            app.editor_show_in_tab(tab, popup, false, window, cx);
+            app.editor_activate(0, window, cx);
+        });
+        settle(&mut vcx);
+        let tab = app.read_with(&vcx, |app, _| app.tabs[0].tree_id.get());
+        let state = vcx.update(|_, cx| editor_session::get(cx, tab)).unwrap();
+        assert_eq!(state.files, [files[0].clone()]);
+        assert_eq!(
+            state.web,
+            [editor_session::WebRecord {
+                url: "https://a.example/".into(),
+                at: 0,
+                right: false,
+                front: true,
+            }]
+        );
+
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.tabs[0].code = None;
+            app.editor_sync(window, cx);
+            app.editor.restored.remove(&tab);
+            app.editor_restore_active(window, cx);
+        });
+        wait(&mut vcx, |vcx| strip(&app, vcx).0.len() == 2);
+        assert_eq!(
+            strip(&app, &mut vcx),
+            (
+                vec!["https://a.example/".to_string(), "a.html".to_string()],
+                0
+            )
+        );
+    }
+
+    #[gpui::test]
+    fn file_links_still_open_in_the_editor_with_html_as_source(cx: &mut TestAppContext) {
+        let (dir, files) = folder(&["a.html", "b.pdf", "c.png", "d.mp3"]);
+        // Enough for each to be taken for what its name says.
+        let pdf = b"%PDF-1.7\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n\
+            2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n\
+            3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]>>endobj\n\
+            trailer<</Root 1 0 R>>\n%%EOF\n";
+        std::fs::write(&files[1], pdf).unwrap();
+        image::RgbImage::new(4, 4).save(&files[2]).unwrap();
+        std::fs::write(&files[3], b"ID3\x04\0\0\0\0\0\0\xff\xfb\x90\0").unwrap();
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        let view = pane(&app, &mut vcx);
+        for file in &files {
+            view.update(&mut vcx, |_, cx| {
+                cx.emit(OpenFileRequested {
+                    path: file.clone(),
+                    line: None,
+                    column: None,
+                    is_dir: false,
+                })
+            });
+            eprintln!("opening {}", file.display());
+            let id = front(&app, &mut vcx, file);
+            assert!(!previewing(&app, &mut vcx, id), "html as source");
+            let media = app.read_with(&vcx, |app, _| app.buffer(id).unwrap().media.is_some());
+            assert_eq!(media, *file != files[0], "{}", file.display());
+        }
+        assert_eq!(
+            strip(&app, &mut vcx).0,
+            ["a.html", "b.pdf", "c.png", "d.mp3"]
+        );
+        drop(dir);
     }
 
     #[gpui::test]

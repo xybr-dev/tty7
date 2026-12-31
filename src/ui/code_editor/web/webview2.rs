@@ -1,5 +1,6 @@
-//! A page: a WebView2 in a child window of ours, serving its own files (see
-//! `rules`) and held to showing them.
+//! A page: a WebView2 in a child window of ours. A file's page serves its own
+//! files (see `rules`) and is held to showing them; a web tab's goes about the
+//! web and no further (see `address`).
 
 #[path = "webview2/rules.rs"]
 mod rules;
@@ -11,13 +12,15 @@ use gpui::Window;
 use raw_window_handle::{
     HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle,
 };
-use tty7_core::host::SharedHost;
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
-    AcceleratorKeyPressedEventHandler, DownloadStartingEventHandler, FocusChangedEventHandler,
-    LaunchingExternalUriSchemeEventHandler, NavigationStartingEventHandler,
+    AcceleratorKeyPressedEventHandler, ClearBrowsingDataCompletedHandler,
+    DocumentTitleChangedEventHandler, DownloadStartingEventHandler, FocusChangedEventHandler,
+    HistoryChangedEventHandler, LaunchingExternalUriSchemeEventHandler,
+    NavigationCompletedEventHandler, NavigationStartingEventHandler,
     NewWindowRequestedEventHandler, PermissionRequestedEventHandler, ProcessFailedEventHandler,
-    ScreenCaptureStartingEventHandler, take_pwstr,
+    ScreenCaptureStartingEventHandler, SourceChangedEventHandler, WindowCloseRequestedEventHandler,
+    take_pwstr,
 };
 use windows061::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows061::Win32::UI::Input::KeyboardAndMouse::{
@@ -30,7 +33,8 @@ use windows061::core::{BOOL, HSTRING, Interface as _, PWSTR};
 use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::{WebViewBuilder, WebViewBuilderExtWindows as _, WebViewExtWindows as _};
 
-use super::{BufferId, Event};
+use super::address::{self, Navigation, PageCommand};
+use super::{BufferId, Event, Show};
 pub(super) use rules::{Site, locate};
 
 /// Without DirectComposition, GPUI's surface does not let a child window show
@@ -64,10 +68,28 @@ pub(super) fn parent(window: &Window) -> Result<Parent, String> {
     }
 }
 
+/// A window a page is waiting for. Dropped unanswered, the page gets none.
+pub(in crate::ui::code_editor) struct Popup {
+    args: ICoreWebView2NewWindowRequestedEventArgs,
+    deferral: ICoreWebView2Deferral,
+    /// The opener's, which the window has to share.
+    environment: ICoreWebView2Environment,
+}
+
+impl Drop for Popup {
+    fn drop(&mut self) {
+        // SAFETY: a COM call on the thread that made the webview.
+        unsafe {
+            let _ = self.deferral.Complete();
+        }
+    }
+}
+
 pub(super) struct WebPage {
     view: wry::WebView,
-    /// The file's own address; the page may have followed a link since.
-    url: String,
+    /// The file's own address; the page may have followed a link since. None
+    /// for a web tab.
+    file: Option<String>,
     bounds: Cell<(i32, i32, i32, i32)>,
     visible: Cell<bool>,
     enabled: Cell<bool>,
@@ -76,44 +98,75 @@ pub(super) struct WebPage {
 pub(super) async fn open(
     parent: Parent,
     id: BufferId,
-    host: SharedHost,
-    site: Site,
+    show: Show,
     events: smol::channel::Sender<Event>,
 ) -> Result<WebPage, String> {
+    let web = matches!(show, Show::Web { .. });
     // Never the user's Edge profile, and never the folder beside the
-    // executable that WebView2 would fall back to.
+    // executable that WebView2 would fall back to. Web tabs keep theirs; files
+    // keep nothing, in a folder of their own.
     let data = tty7_core::core::config::config_dir_path()
         .ok_or("no data folder")?
-        .join("webview");
+        .join(if web { "web" } else { "webview" });
     let mut context = wry::WebContext::new(Some(data));
-    let url = site.url.clone();
-    let served = site.clone();
-    let view = WebViewBuilder::new_with_web_context(&mut context)
-        .with_asynchronous_custom_protocol(rules::SCHEME.into(), move |_, request, responder| {
-            let (host, site) = (host.clone(), served.clone());
-            smol::unblock(move || responder.respond(rules::respond(&*host, &site, &request)))
-                .detach();
-        })
+    let mut builder = WebViewBuilder::new_with_web_context(&mut context)
         .with_visible(false)
         .with_focused(false)
-        .with_incognito(true)
+        .with_incognito(!web)
         .with_devtools(false)
         .with_clipboard(false)
         .with_browser_accelerator_keys(false)
-        .with_default_context_menus(false)
+        .with_default_context_menus(false);
+    let (mut file, mut origin, mut popup) = (None, None, None);
+    let url;
+    match show {
+        Show::File { host, site } => {
+            (url, origin) = (site.url.clone(), Some(site.origin.clone()));
+            file = Some(site.url.clone());
+            builder = builder.with_asynchronous_custom_protocol(
+                rules::SCHEME.into(),
+                move |_, request, responder| {
+                    let (host, site) = (host.clone(), site.clone());
+                    smol::unblock(move || {
+                        responder.respond(rules::respond(&*host, &site, &request))
+                    })
+                    .detach();
+                },
+            );
+        }
+        Show::Web {
+            url: asked,
+            popup: waiting,
+        } => {
+            url = asked;
+            if let Some(waiting) = &waiting {
+                builder = builder.with_environment(waiting.environment.clone());
+            }
+            popup = waiting;
+        }
+    }
+    let view = builder
         .build_as_child_async(&parent)
         .await
         .map_err(|e| e.to_string())?;
     // Asked for above, and quietly left out by a runtime too old to have it.
-    if !in_private(&view).unwrap_or(false) {
+    // Checked both ways: a web tab must not be private, nor a file anything else.
+    if in_private(&view).ok() != Some(!web) {
         return Err("the installed WebView2 is too old".into());
     }
     // Everything is locked down before the page is asked for.
-    restrict(&view, parent, id, site.origin, events).map_err(|e| e.to_string())?;
-    view.load_url(&url).map_err(|e| e.to_string())?;
+    restrict(&view, parent, id, origin, events).map_err(|e| e.to_string())?;
+    match popup {
+        // The window goes to the page that asked, which then loads it.
+        Some(popup) => {
+            // SAFETY: COM calls on the thread that made both webviews.
+            unsafe { popup.args.SetNewWindow(&view.webview()) }.map_err(|e| e.to_string())?;
+        }
+        None => view.load_url(&url).map_err(|e| e.to_string())?,
+    }
     Ok(WebPage {
         view,
-        url,
+        file,
         bounds: Default::default(),
         visible: Cell::new(false),
         enabled: Cell::new(true),
@@ -147,9 +200,11 @@ fn restrict(
     view: &wry::WebView,
     parent: Parent,
     id: BufferId,
-    origin: String,
+    // A file page's own; None for a web tab.
+    origin: Option<String>,
     events: smol::channel::Sender<Event>,
 ) -> windows061::core::Result<()> {
+    let web = origin.is_none();
     let core = view.webview();
     let controller = view.controller();
     let mut token = 0;
@@ -177,11 +232,15 @@ fn restrict(
             })),
             &mut token,
         )?;
+        let tx = events.clone();
         core.cast::<ICoreWebView2_4>()?.add_DownloadStarting(
-            &DownloadStartingEventHandler::create(Box::new(|_, args| {
+            &DownloadStartingEventHandler::create(Box::new(move |_, args| {
                 if let Some(args) = args {
                     args.SetCancel(true)?;
                     args.SetHandled(true)?;
+                    if web {
+                        let _ = tx.try_send(Event::Download);
+                    }
                 }
                 Ok(())
             })),
@@ -215,11 +274,18 @@ fn restrict(
                 let url = pwstr(|out| args.Uri(out));
                 let mut clicked = BOOL::default();
                 args.IsUserInitiated(&mut clicked)?;
-                match rules::navigation(&url, &home, clicked.as_bool()) {
-                    rules::Navigation::Stay => {}
+                let verdict = match &home {
+                    Some(home) => rules::navigation(&url, home, clicked.as_bool()),
+                    None => address::navigation(&url, clicked.as_bool()),
+                };
+                match verdict {
+                    Navigation::Stay if web => {
+                        let _ = tx.try_send(Event::Loading(id, true));
+                    }
+                    Navigation::Stay => {}
                     other => {
                         args.SetCancel(true)?;
-                        if other == rules::Navigation::Browse {
+                        if other == Navigation::Browse {
                             let _ = tx.try_send(Event::Browse(url));
                         }
                     }
@@ -238,15 +304,31 @@ fn restrict(
                 let url = pwstr(|out| args.Uri(out));
                 let mut clicked = BOOL::default();
                 args.IsUserInitiated(&mut clicked)?;
-                match rules::navigation(&url, &origin, clicked.as_bool()) {
-                    // There are no other windows: a link of the page's own
+                let verdict = match &origin {
+                    Some(origin) => rules::navigation(&url, origin, clicked.as_bool()),
+                    None => address::popup(&url, clicked.as_bool()),
+                };
+                match verdict {
+                    // A web page's window is another web tab, which answers
+                    // for it once it has a webview.
+                    Navigation::Stay if web => {
+                        if let Some(core) = core {
+                            let popup = Popup {
+                                environment: core.cast::<ICoreWebView2_2>()?.Environment()?,
+                                deferral: args.GetDeferral()?,
+                                args,
+                            };
+                            let _ = tx.try_send(Event::Popup(id, url, popup));
+                        }
+                    }
+                    // A file's page has no other windows: a link of its own
                     // that asks for one opens here.
-                    rules::Navigation::Stay if clicked.as_bool() => {
+                    Navigation::Stay if clicked.as_bool() => {
                         if let Some(core) = core {
                             core.Navigate(&HSTRING::from(url))?;
                         }
                     }
-                    rules::Navigation::Browse => {
+                    Navigation::Browse => {
                         let _ = tx.try_send(Event::Browse(url));
                     }
                     _ => {}
@@ -284,7 +366,12 @@ fn restrict(
             &mut token,
         )?;
 
+        if web {
+            report(&core, id, events.clone())?;
+        }
+
         let app = parent.0.get();
+        let pages = web.then(|| core.clone());
         controller.add_AcceleratorKeyPressed(
             &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else {
@@ -323,7 +410,14 @@ fn restrict(
                     alt: down(VK_MENU),
                     alt_graph: control && down(VK_RMENU),
                 };
-                if !rules::page_keeps(key, held) {
+                if let Some(core) = &pages
+                    && !held.alt_graph
+                    && let Some(command) =
+                        address::page_command(key, held.control, held.shift, held.alt)
+                {
+                    args.SetHandled(true)?;
+                    run(core, command)?;
+                } else if !rules::page_keeps(key, held) {
                     args.SetHandled(true)?;
                     post(message)?;
                 }
@@ -335,7 +429,108 @@ fn restrict(
     Ok(())
 }
 
+/// What only a web tab tells the app: where it is, and how it is getting on.
+///
+/// # Safety
+/// COM calls, on the thread that made the webview.
+unsafe fn report(
+    core: &ICoreWebView2,
+    id: BufferId,
+    events: smol::channel::Sender<Event>,
+) -> windows061::core::Result<()> {
+    let mut token = 0;
+    unsafe {
+        let tx = events.clone();
+        core.add_SourceChanged(
+            &SourceChangedEventHandler::create(Box::new(move |core, _| {
+                if let Some(core) = core {
+                    let _ = tx.try_send(Event::Source(id, pwstr(|out| core.Source(out))));
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        let tx = events.clone();
+        core.add_DocumentTitleChanged(
+            &DocumentTitleChangedEventHandler::create(Box::new(move |core, _| {
+                if let Some(core) = core {
+                    let _ = tx.try_send(Event::Title(id, pwstr(|out| core.DocumentTitle(out))));
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        let tx = events.clone();
+        core.add_HistoryChanged(
+            &HistoryChangedEventHandler::create(Box::new(move |core, _| {
+                if let Some(core) = core {
+                    let (mut back, mut forward) = (BOOL::default(), BOOL::default());
+                    core.CanGoBack(&mut back)?;
+                    core.CanGoForward(&mut forward)?;
+                    let _ = tx.try_send(Event::History(id, back.as_bool(), forward.as_bool()));
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        let tx = events.clone();
+        core.add_NavigationCompleted(
+            &NavigationCompletedEventHandler::create(Box::new(move |_, _| {
+                let _ = tx.try_send(Event::Loading(id, false));
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        core.add_WindowCloseRequested(
+            &WindowCloseRequestedEventHandler::create(Box::new(move |_, _| {
+                let _ = events.try_send(Event::Close(id));
+                Ok(())
+            })),
+            &mut token,
+        )?;
+    }
+    Ok(())
+}
+
+/// # Safety
+/// COM calls, on the thread that made the webview.
+unsafe fn run(core: &ICoreWebView2, command: PageCommand) -> windows061::core::Result<()> {
+    unsafe {
+        match command {
+            PageCommand::Reload => core.Reload(),
+            PageCommand::Stop => core.Stop(),
+            PageCommand::Back => core.GoBack(),
+            PageCommand::Forward => core.GoForward(),
+        }
+    }
+}
+
 impl WebPage {
+    pub(super) fn command(&self, command: PageCommand) {
+        // SAFETY: on the thread that made the webview.
+        unsafe {
+            let _ = run(&self.view.webview(), command);
+        }
+    }
+
+    /// Clears the whole of this page's profile; `false` when it cannot.
+    pub(super) fn clear_data(&self, events: smol::channel::Sender<Event>) -> bool {
+        let done = ClearBrowsingDataCompletedHandler::create(Box::new(move |result| {
+            let _ = events.try_send(Event::Cleared(result.is_ok()));
+            Ok(())
+        }));
+        let clear = || -> windows061::core::Result<()> {
+            // SAFETY: COM calls on the thread that made the webview.
+            unsafe {
+                let core = self.view.webview().cast::<ICoreWebView2_13>()?;
+                core.Profile()?
+                    .cast::<ICoreWebView2Profile2>()?
+                    .ClearBrowsingDataAll(&done)
+            }
+        };
+        clear().is_ok()
+    }
+
     /// In device pixels, from the window's top left.
     pub(super) fn set_bounds(&self, x: i32, y: i32, width: i32, height: i32) {
         if self.bounds.replace((x, y, width, height)) == (x, y, width, height) {
@@ -373,14 +568,17 @@ impl WebPage {
 
     /// Shows the file as it is now, from wherever its links have led.
     pub(super) fn reload(&self) {
+        let Some(url) = &self.file else {
+            return;
+        };
         let core = self.view.webview();
         // SAFETY: on the thread that made the webview.
         unsafe {
             // Reloading keeps the scroll position; going there anew does not.
-            if rules::same_file(&pwstr(|out| core.Source(out)), &self.url) {
+            if rules::same_file(&pwstr(|out| core.Source(out)), url) {
                 let _ = core.Reload();
             } else {
-                let _ = self.view.load_url(&self.url);
+                let _ = self.view.load_url(url);
             }
         }
     }

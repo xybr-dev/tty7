@@ -216,6 +216,9 @@ pub struct Config {
     #[serde(default, deserialize_with = "de_lenient")]
     pub link_file_open: Option<LinkFileOpen>,
     pub link_file_command: Option<String>,
+    /// Where a clicked web link opens.
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub link_url_open: LinkUrlOpen,
     pub ssh_loopback_forward: bool,
     pub cursor_blink: bool,
     pub scrollback_limit: usize,
@@ -824,6 +827,7 @@ impl Default for Config {
             link_url: true,
             link_file_open: Some(LinkFileOpen::Internal),
             link_file_command: None,
+            link_url_open: LinkUrlOpen::Internal,
             ssh_loopback_forward: true,
             cursor_blink: true,
             scrollback_limit: 10_000,
@@ -1611,6 +1615,18 @@ pub enum LinkFileOpen {
     Command,
 }
 
+/// What opens when a web link in the grid is clicked, where tty7 can show
+/// pages; elsewhere it is always the browser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkUrlOpen {
+    /// A web tab in tty7.
+    #[default]
+    Internal,
+    /// The default browser.
+    Browser,
+}
+
 /// How the diff overlay lays a file out. Side-by-side is the default because
 /// that is what everyone already sees.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1928,6 +1944,16 @@ mod tests {
         // Unknown values fall back rather than refusing the whole file.
         let garbage: Config = serde_json::from_str(r#"{"link_file_open":"emacs"}"#).unwrap();
         assert_eq!(garbage.file_open_mode(), LinkFileOpen::Internal);
+    }
+
+    #[test]
+    fn web_links_open_in_a_tab_unless_the_config_says_otherwise() {
+        let old: Config = serde_json::from_str(r#"{"link_url":true}"#).unwrap();
+        assert_eq!(old.link_url_open, LinkUrlOpen::Internal);
+        let browser: Config = serde_json::from_str(r#"{"link_url_open":"browser"}"#).unwrap();
+        assert_eq!(browser.link_url_open, LinkUrlOpen::Browser);
+        let garbage: Config = serde_json::from_str(r#"{"link_url_open":"lynx"}"#).unwrap();
+        assert_eq!(garbage.link_url_open, LinkUrlOpen::Internal);
     }
 
     #[test]

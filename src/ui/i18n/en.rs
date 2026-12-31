@@ -645,6 +645,25 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::LinkDirOutsideTree => {
             "{path} — on another machine, and outside every folder the Files panel has open"
         }
+        L10nKey::OpenLinksWith => "Open links with",
+        L10nKey::SettingsOpenLinksDesc => "{modifier}-click a web link to open it here",
+        L10nKey::SettingsOpenLinksTab => "tty7 tab",
+        L10nKey::SettingsOpenLinksBrowser => "Browser",
+        L10nKey::SettingsSearchOpenLinksWithKeywords => "link url web browser open tab",
+        L10nKey::ClearWebData => "Clear Web Tab Data",
+        L10nKey::ClearWebDataDesc => "Cookies, sign-ins and cache that web tabs have kept",
+        L10nKey::SettingsSearchClearWebDataKeywords => {
+            "web cookies cache sign out clear browsing data"
+        }
+        L10nKey::WebDataCleared => "Web tab data cleared",
+        L10nKey::WebDataNotCleared => "Could not clear web tab data",
+        L10nKey::WebDataNeedsTab => "Open a web tab first, then clear its data",
+        L10nKey::WebDownloadRefused => "Web tabs do not download. Use Open in Browser.",
+        L10nKey::WebBack => "Back",
+        L10nKey::WebForward => "Forward",
+        L10nKey::WebStop => "Stop loading",
+        L10nKey::WebCopyAddress => "Copy address",
+        L10nKey::WebNotSecure => "Not secure",
         L10nKey::OpenFilesWith => "Open files with",
         L10nKey::SettingsOpenFilesWithDesc => {
             "Use {path}, {line}, {column}. Empty uses the default app."

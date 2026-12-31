@@ -36,6 +36,25 @@ pub(crate) struct TabEditor {
     /// The right group of a split editor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) split: Option<SplitEditor>,
+    /// Web tabs, kept apart from `files` so that a version without them still
+    /// reads its own lists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) web: Vec<WebRecord>,
+}
+
+/// One web tab of either group.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct WebRecord {
+    pub(crate) url: String,
+    /// Its place in its group's strip.
+    #[serde(default)]
+    pub(crate) at: usize,
+    /// In the right group of a split editor.
+    #[serde(default)]
+    pub(crate) right: bool,
+    /// The one in front of its group.
+    #[serde(default)]
+    pub(crate) front: bool,
 }
 
 /// The right-hand group of a split editor.
@@ -208,6 +227,12 @@ mod tests {
                         active: 0,
                         focused: true,
                     }),
+                    web: vec![WebRecord {
+                        url: "https://a.example/".into(),
+                        at: 1,
+                        right: true,
+                        front: true,
+                    }],
                 },
                 touched: 7,
             },
@@ -225,6 +250,29 @@ mod tests {
             serde_json::from_str(r#"{"files": ["/a.rs"], "active": 0, "visible": true}"#).unwrap();
         assert_eq!(state.split, None);
         assert!(!serde_json::to_string(&state).unwrap().contains("split"));
+    }
+
+    #[test]
+    fn web_tabs_are_a_list_of_their_own_that_older_versions_skip() {
+        let state = TabEditor {
+            files: vec![PathBuf::from("/a.rs")],
+            web: vec![WebRecord {
+                url: "https://a.example/".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&state).unwrap();
+        #[derive(Deserialize)]
+        struct Old {
+            files: Vec<PathBuf>,
+        }
+        let old: Old = serde_json::from_str(&json).unwrap();
+        assert_eq!(old.files, state.files);
+        let old_file = r#"{"files": ["/a.rs"], "active": 0, "visible": true}"#;
+        let read: TabEditor = serde_json::from_str(old_file).unwrap();
+        assert!(read.web.is_empty());
+        assert!(!serde_json::to_string(&read).unwrap().contains("web"));
     }
 
     #[test]

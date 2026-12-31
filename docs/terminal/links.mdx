@@ -14,6 +14,13 @@ across two lines — tty7 stitches it back together before opening it.
 Turn detection off with **Settings → Terminal → Links → Detect URLs**
 (`link_url: false`).
 
+On Windows, an `http` or `https` link opens in a [web tab](/window/side-panel#web-tabs)
+inside tty7, whether it points at your own machine or anywhere else. Right-click
+it for **Open in Browser**. **Settings → Terminal → Links → Open links with**
+(`link_url_open`: `internal` or `browser`) sends every click to your default
+browser instead. On macOS and Linux links always open in the browser. Addresses
+longer than 8 KB or holding control characters are ignored.
+
 ## Files
 
 A file path in the output — a compiler error, a test failure, a `grep -n` hit —
@@ -74,11 +81,11 @@ that did not moves to the built-in editor.
 
 ## localhost ports
 
-<kbd>⌘</kbd>-clicking `localhost:3000` opens it in your browser, which is only
-useful if the server is on this machine.
+<kbd>⌘</kbd>-clicking `localhost:3000` opens it as above, which is only useful
+if the server is on this machine.
 
 When the pane is inside an SSH session it usually is not, so tty7 opens a port
-forward through that connection first and points the browser at the local end.
+forward through that connection first and opens the local end.
 The forward is built on the click if it is not there already.
 
 This is on by default; **Settings → Terminal → Links → Forward remote ports**

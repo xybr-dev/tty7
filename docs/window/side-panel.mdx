@@ -31,7 +31,8 @@ answer to.
 
 The ports section is the quickest answer to "what is this pane serving, and
 where" — the same data `tty7 procs` prints. A port row copies `localhost:PORT`,
-and on a local pane opens it in your browser.
+and on a local pane opens it: in a [web tab](#web-tabs) on Windows, in your
+browser elsewhere.
 
 ## Files
 
@@ -260,6 +261,32 @@ Pages need the WebView2 runtime, which Windows 11 includes; without it the pane
 says so and offers the browser. They are not offered for remote files, or when
 tty7 runs with `GPUI_DISABLE_DIRECT_COMPOSITION`. While a page is on screen a
 theme's background picture is left out.
+
+### Web tabs
+
+On Windows, a web link clicked in the terminal or a port opened from the Info
+panel shows in a tab of the editor. An address already open in that tab of tty7
+comes to the front instead of opening twice. The row over the page has back,
+forward, reload or stop, the address with its host picked out and **Not secure**
+on plain `http` to another machine, **Copy address** and **Open in Browser**.
+<kbd>F5</kbd> and <kbd>Ctrl</kbd>+<kbd>R</kbd> reload,
+<kbd>Alt</kbd>+<kbd>←</kbd> and <kbd>→</kbd> go back and forward, and
+<kbd>Esc</kbd> is the page's.
+
+Web tabs keep their cookies and sign-ins between launches in a profile of tty7's
+own, apart from your browser's; **Clear Web Tab Data**, in Search Everywhere and
+Settings → Terminal → Links, empties it while a web tab is open. Passwords and
+forms are not saved. Every permission request is refused (pages can still copy
+to the clipboard), and so are downloads: use **Open in Browser** for those. A
+window a page opens after a click becomes another web tab. Some sign-in providers
+require a separate browser. Use **Open in Browser** for those.
+
+Only the pages on screen and one other are kept loaded, counting HTML pages too.
+Coming back to any other loads its address again, so text typed into a form and
+not sent is lost. Web tabs come back after a restart, with the address
+saved in the session file. This includes the query and fragment, which can
+contain tokens. Usernames and passwords before the host are removed. Tabs
+opened through a forwarded port and popups are omitted.
 
 ### Where it opens
 

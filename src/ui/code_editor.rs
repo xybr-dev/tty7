@@ -24,6 +24,7 @@ use crate::ui::host_ops::{HostId, HostOps, MTime, SharedHost, WatchSub};
 use crate::ui::i18n::{L10nKey, t, t_fmt};
 
 mod gutter;
+mod media;
 mod nav;
 pub(crate) mod outline;
 mod problems;
@@ -122,6 +123,9 @@ pub(crate) struct OpenFile {
     pub(crate) conflict: Option<DiskConflict>,
     pub(crate) preview: bool,
     pub(crate) wrap: bool,
+    /// Set for a picture: shown, never edited or written (see `media`).
+    /// `input` is then empty and never drawn.
+    media: Option<Entity<media::MediaView>>,
     /// The rendered Markdown, made the first time the file is previewed and
     /// kept while it is open. Holding it here, rather than handing the text to
     /// a fresh `TextView` on every frame, is what keeps a long file usable:
@@ -157,15 +161,33 @@ impl OpenFile {
         self.untitled.is_none() && self.host.id() == host && self.path == path
     }
 
+    /// What takes the keyboard when this file is in front.
+    fn focus_handle(&self, cx: &gpui::App) -> gpui::FocusHandle {
+        match &self.media {
+            Some(view) => view.read(cx).focus.clone(),
+            None => self.input.read(cx).focus_handle(cx),
+        }
+    }
+
+    /// Whatever is being read for this buffer describes a file that has since
+    /// moved or gone, and is dropped when it lands.
+    fn abandon_reads(&mut self, cx: &mut Context<Tty7App>) {
+        self.reload_seq = self.reload_seq.wrapping_add(1);
+        if let Some(view) = &self.media {
+            view.update(cx, |view, cx| view.abandon_read(cx));
+        }
+    }
+
     fn language(&self) -> &'static str {
-        if self.untitled.is_some() {
+        if self.untitled.is_some() || self.media.is_some() {
             return "text";
         }
         language_for_path(&self.path)
     }
 
     fn local(&self) -> Option<LocalFile> {
-        (self.untitled.is_none() && self.host.id().is_local()).then(|| LocalFile {
+        let text = self.untitled.is_none() && self.media.is_none();
+        (text && self.host.id().is_local()).then(|| LocalFile {
             id: self.id(),
             input: self.input.clone(),
             path: self.path.clone(),
@@ -610,17 +632,30 @@ enum EditorOpenError {
     Message(String),
 }
 
-/// A file read off its host, decoded, with everything needed to edit it.
+/// A file read off its host, decoded, with everything needed to show it.
 struct Loaded {
     path: PathBuf,
-    text: String,
-    format: TextFormat,
     mtime: Option<MTime>,
-    config: EditorConfig,
+    content: Content,
 }
 
-/// Reads, sizes, decodes and configures a file, on the host's own thread.
-fn load_file(h: &dyn tty7_core::host::Host, requested: PathBuf) -> Result<Loaded, EditorOpenError> {
+enum Content {
+    Text {
+        text: String,
+        format: TextFormat,
+        config: EditorConfig,
+    },
+    Media(media::Opened),
+}
+
+/// Reads, sizes, decodes and configures a file, on the host's own thread. A
+/// picture opened with nothing to show it yet (`decode` off) is only looked
+/// at: its pixels wait until it is drawn.
+fn load_file(
+    h: &dyn tty7_core::host::Host,
+    requested: PathBuf,
+    decode: bool,
+) -> Result<Loaded, EditorOpenError> {
     let path = h.canonicalize(&requested).unwrap_or(requested);
     let meta = h.stat(&path).map_err(|e| {
         EditorOpenError::Message(t_fmt(
@@ -628,31 +663,53 @@ fn load_file(h: &dyn tty7_core::host::Host, requested: PathBuf) -> Result<Loaded
             &[("path", &path.display().to_string()), ("e", &e.to_string())],
         ))
     })?;
-    if meta.len > MAX_FILE_BYTES {
-        return Err(EditorOpenError::Message(t_fmt(
+    // Only a name that promises a picture is worth reading past the text
+    // limit: the host has no way to read just the start of a file.
+    let limit = if media::has_image_extension(&path) {
+        media::MAX_MEDIA_BYTES
+    } else {
+        MAX_FILE_BYTES
+    };
+    let too_large = || {
+        EditorOpenError::Message(t_fmt(
             L10nKey::EditorFileTooLarge,
             &[
                 ("path", &path.display().to_string()),
                 ("size", &(meta.len / (1024 * 1024)).to_string()),
             ],
-        )));
+        ))
+    };
+    if meta.len > limit {
+        return Err(too_large());
     }
-    let bytes = h.read_file(&path, MAX_FILE_BYTES).map_err(|e| {
+    let bytes = h.read_file(&path, limit).map_err(|e| {
         EditorOpenError::Message(t_fmt(
             L10nKey::EditorCantRead,
             &[("path", &path.display().to_string()), ("e", &e.to_string())],
         ))
     })?;
+    if let Some(media) = media::read(&bytes, decode) {
+        return Ok(Loaded {
+            path,
+            mtime: meta.mtime,
+            content: Content::Media(media),
+        });
+    }
     let Some(decoded) = editor_text::decode(&bytes) else {
         return Err(EditorOpenError::NotText(path));
     };
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(too_large());
+    }
     let config = read_editorconfig(h, &path);
     Ok(Loaded {
         path,
-        text: decoded.text,
-        format: decoded.format,
         mtime: meta.mtime,
-        config,
+        content: Content::Text {
+            text: decoded.text,
+            format: decoded.format,
+            config,
+        },
     })
 }
 
@@ -841,7 +898,7 @@ enum SaveOutcome {
 fn write_checked(
     h: &dyn tty7_core::host::Host,
     target: &Path,
-    bytes: &[u8],
+    bytes: &media::SaveBytes,
     expect: Option<Option<MTime>>,
 ) -> SaveOutcome {
     if let Some(expected) = expect {
@@ -854,7 +911,7 @@ fn write_checked(
             Err(e) => return SaveOutcome::Failed(e),
         }
     }
-    match h.write_file(target, bytes) {
+    match h.write_file(target, bytes.as_slice()) {
         Ok(meta) => SaveOutcome::Saved(meta.mtime),
         Err(e) => SaveOutcome::Failed(e),
     }
@@ -884,6 +941,19 @@ impl Tty7App {
 
     fn buffer_mut(&mut self, id: BufferId) -> Option<&mut OpenFile> {
         self.editor.buffers.iter_mut().find(|b| b.id() == id)
+    }
+
+    /// The buffer, if it is one with text to work on — not a picture.
+    fn text_buffer(&self, id: BufferId) -> Option<&OpenFile> {
+        self.buffer(id).filter(|f| f.media.is_none())
+    }
+
+    fn text_buffer_mut(&mut self, id: BufferId) -> Option<&mut OpenFile> {
+        self.buffer_mut(id).filter(|f| f.media.is_none())
+    }
+
+    fn active_text_buffer(&self) -> Option<&OpenFile> {
+        self.active_buffer().filter(|f| f.media.is_none())
     }
 
     fn buffer_at(&self, host: HostId, path: &Path) -> Option<BufferId> {
@@ -1138,6 +1208,9 @@ impl Tty7App {
         let Some(file) = self.buffer_mut(id) else {
             return;
         };
+        if file.media.is_some() {
+            return;
+        }
         // A line to land on is a place in the source. A Markdown file that
         // would otherwise open rendered (the remembered preview) opens as
         // text here, or the cursor would be placed somewhere nobody can see.
@@ -1189,7 +1262,7 @@ impl Tty7App {
             host.clone(),
             window,
             cx,
-            move |h| load_file(h, p),
+            move |h| load_file(h, p, true),
             move |app, opened, window, cx| match opened {
                 Ok(loaded) => {
                     let id = app.editor_install(host, loaded, tab, true, window, cx);
@@ -1312,22 +1385,40 @@ impl Tty7App {
             return id;
         }
         let language = language_for_path(&loaded.path);
-        let indent = loaded
-            .config
-            .indent(editor_text::detect_indent(&loaded.text, language));
+        let (text, format, config, media) = match loaded.content {
+            Content::Text {
+                text,
+                format,
+                config,
+            } => (text, format, config, None),
+            Content::Media(media) => (
+                String::new(),
+                TextFormat::default(),
+                EditorConfig::default(),
+                Some(media),
+            ),
+        };
+        let indent = config.indent(editor_text::detect_indent(&text, language));
         let id = self.editor_new_buffer(
             host,
             loaded.path,
             None,
-            loaded.text,
-            loaded.format,
-            loaded.config,
+            text,
+            format,
+            config,
             indent,
             loaded.mtime,
             window,
             cx,
         );
+        let is_media = media.is_some();
+        if let Some(media) = media {
+            self.editor_attach_media(id, media, cx);
+        }
         self.editor_show_in_tab(tab, id, front, window, cx);
+        if is_media {
+            self.editor_media_opened(window, cx);
+        }
         self.editor_rebuild_watcher(cx);
         id
     }
@@ -1410,6 +1501,7 @@ impl Tty7App {
             conflict: None,
             preview,
             wrap,
+            media: None,
             preview_doc: None,
             gutter: git_gutter,
             _sub: sub,
@@ -1440,7 +1532,7 @@ impl Tty7App {
     /// Re-derives whether a buffer differs from what is on disk, after an
     /// edit of any kind — typing, undo, a reload, a save rule.
     fn editor_note_edit(&mut self, id: BufferId, cx: &mut Context<Self>) {
-        let Some(f) = self.buffer(id) else {
+        let Some(f) = self.text_buffer(id) else {
             return;
         };
         let state = f.input.read(cx);
@@ -1567,7 +1659,7 @@ impl Tty7App {
 
     fn focus_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(f) = self.active_buffer() {
-            f.input.update(cx, |input, cx| input.focus(window, cx));
+            f.focus_handle(cx).focus(window, cx);
         }
     }
 
@@ -1628,6 +1720,9 @@ impl Tty7App {
         let Some(f) = self.buffer_mut(id) else {
             return;
         };
+        if f.media.is_some() {
+            return;
+        }
         f.wrap = !f.wrap;
         let wrap = f.wrap;
         f.input.clone().update(cx, |st, cx| {
@@ -1644,7 +1739,7 @@ impl Tty7App {
         let Some(id) = self.tab_code().and_then(TabCode::active_id) else {
             return;
         };
-        let Some(f) = self.buffer_mut(id) else {
+        let Some(f) = self.text_buffer_mut(id) else {
             return;
         };
         f.format.line_ending = match f.format.line_ending {
@@ -1667,7 +1762,8 @@ impl Tty7App {
         if !self.code_panel_visible() {
             return false;
         }
-        let Some(input) = self.active_buffer().map(|f| f.input.clone()) else {
+        let text = self.active_text_buffer();
+        let Some(input) = text.map(|f| f.input.clone()) else {
             return false;
         };
         let handle = input.read(cx).focus_handle(cx);
@@ -1746,17 +1842,14 @@ impl Tty7App {
 
     /// Whether an editor exists to run [`Self::editor_dispatch`] on.
     pub(crate) fn editor_can_dispatch(&self) -> bool {
-        self.code_panel_visible() && self.active_buffer().is_some()
+        self.code_panel_visible() && self.active_text_buffer().is_some()
     }
 
     pub(crate) fn editor_has_focus(&self, window: &Window, cx: &Context<Self>) -> bool {
         self.code_panel_visible()
-            && self.active_buffer().is_some_and(|f| {
-                f.input
-                    .read(cx)
-                    .focus_handle(cx)
-                    .contains_focused(window, cx)
-            })
+            && self
+                .active_buffer()
+                .is_some_and(|f| f.focus_handle(cx).contains_focused(window, cx))
     }
 
     /// Whether anything in the editor panel — the text, its search bar, the
@@ -1810,7 +1903,7 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(f) = self.buffer_mut(id) else {
+        let Some(f) = self.text_buffer_mut(id) else {
             return;
         };
         if f.untitled.is_some() {
@@ -1834,12 +1927,13 @@ impl Tty7App {
         } else {
             text
         };
-        let bytes = match editor_text::encode(&text, &f.format) {
-            Ok(bytes) => bytes,
-            Err(e) => {
+        let bytes = match media::SaveBytes::of(f, &text, &f.format) {
+            Some(Ok(bytes)) => bytes,
+            Some(Err(e)) => {
                 self.editor_offer_utf8(id, then_close, e.unmappable, window, cx);
                 return;
             }
+            None => return,
         };
         let Some(f) = self.buffer_mut(id) else {
             return;
@@ -1994,7 +2088,7 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(f) = self.buffer(id) else {
+        let Some(f) = self.text_buffer(id) else {
             return;
         };
         let suggested = if f.untitled.is_some() {
@@ -2052,7 +2146,7 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(f) = self.buffer(id) else {
+        let Some(f) = self.text_buffer(id) else {
             return;
         };
         let host = f.host.clone();
@@ -2142,7 +2236,7 @@ impl Tty7App {
     }
 
     pub(crate) fn editor_go_to_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.code_panel_visible() || self.active_buffer().is_none() {
+        if !self.editor_can_dispatch() {
             return;
         }
         if let Some(f) = self.tab_code().and_then(TabCode::active_id)
@@ -2369,9 +2463,7 @@ impl Tty7App {
         let Some(f) = this.buffer(id) else {
             return menu;
         };
-        let state = f.input.read(cx);
-        let selected = !state.selected_range().is_empty();
-        let mut menu = menu.min_w(px(220.)).action_context(state.focus_handle(cx));
+        let mut menu = menu.min_w(px(220.)).action_context(f.focus_handle(cx));
         if f.untitled.is_none() {
             menu = menu
                 .item(
@@ -2384,6 +2476,12 @@ impl Tty7App {
                 )
                 .separator();
         }
+        // Of the rest, only the file's own rows mean anything for a picture.
+        if let Some(view) = &f.media {
+            let menu = media::zoom_menu_items(menu, view);
+            return this.editor_file_menu_items(menu, id, app, cx);
+        }
+        let selected = !f.input.read(cx).selected_range().is_empty();
         let menu = menu
             .menu(t(L10nKey::AppMenuUndo), Box::new(edit::Undo))
             .menu(t(L10nKey::AppMenuRedo), Box::new(edit::Redo))
@@ -2783,6 +2881,7 @@ impl Tty7App {
             let language = language_for_path(&f.path);
             f.input
                 .update(cx, |st, cx| st.set_highlighter(language, cx));
+            f.abandon_reads(cx);
             moved = true;
         }
         if moved {
@@ -2803,6 +2902,7 @@ impl Tty7App {
             if f.untitled.is_none() && f.host.id() == host && f.path.starts_with(path) {
                 f.conflict = Some(DiskConflict::Deleted);
                 f.disk_mtime = None;
+                f.abandon_reads(cx);
             }
         }
         cx.notify();
@@ -2867,6 +2967,7 @@ impl Tty7App {
             ExternalChange::Deleted => {
                 f.conflict = Some(DiskConflict::Deleted);
                 f.disk_mtime = None;
+                f.abandon_reads(cx);
                 cx.notify();
             }
             ExternalChange::Reload => self.editor_reload_from_disk(id, window, cx),
@@ -2879,53 +2980,32 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(f) = self.buffer_mut(id) else {
+        let Some(f) = self.buffer(id) else {
             return;
         };
         if f.untitled.is_some() {
             return;
         }
-        let target = f.path.clone();
-        let host = f.host.clone();
-        f.reload_seq = f.reload_seq.wrapping_add(1);
-        let seq = f.reload_seq;
-        HostOps::run_in(
-            host,
+        if f.media.is_some() {
+            self.editor_media_read(id, window, cx);
+            return;
+        }
+        self.editor_read_again(
+            id,
             window,
             cx,
-            move |h| {
-                let bytes = h.read_file(&target, MAX_FILE_BYTES)?;
-                let decoded = editor_text::decode(&bytes).ok_or_else(|| {
+            |h, path| {
+                let bytes = h.read_file(path, MAX_FILE_BYTES)?;
+                editor_text::decode(&bytes).ok_or_else(|| {
                     std::io::Error::new(std::io::ErrorKind::InvalidData, "no longer text")
-                })?;
-                let mtime = h.stat(&target).ok().and_then(|m| m.mtime);
-                Ok((decoded, mtime))
+                })
             },
-            move |app,
-                  result: std::io::Result<(editor_text::Decoded, Option<MTime>)>,
-                  window,
-                  cx| {
+            move |app, result, window, cx| {
                 let Some(f) = app.buffer_mut(id) else {
                     return;
                 };
-                if f.reload_seq != seq {
+                let Ok((decoded, mtime)) = result else {
                     return;
-                }
-                let (decoded, mtime) = match result {
-                    Ok(ok) => ok,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        f.conflict = Some(DiskConflict::Deleted);
-                        f.disk_mtime = None;
-                        cx.notify();
-                        return;
-                    }
-                    // Unreadable for a moment — mid-write, say — is not a
-                    // reason to touch the buffer; the next change event tries
-                    // again.
-                    Err(e) => {
-                        log::warn!("editor: reload of {} failed: {e}", f.path.display());
-                        return;
-                    }
                 };
                 f.disk_mtime = mtime;
                 f.conflict = None;
@@ -2937,6 +3017,63 @@ impl Tty7App {
                 // The replace reports its own change, but only once effects
                 // flush; settle it now so nothing reads a stale flag first.
                 app.editor_note_edit(id, cx);
+            },
+        );
+    }
+
+    /// Reads a buffer's file again off the UI thread, and hands `land` what
+    /// `read` made of it with the modification time it had *before* the read —
+    /// so a write during the read still counts as a change. Nothing lands once
+    /// a newer read, a move, a delete or a close has overtaken this one.
+    fn editor_read_again<T: Send + 'static>(
+        &mut self,
+        id: BufferId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        read: impl FnOnce(&dyn tty7_core::host::Host, &Path) -> std::io::Result<T> + Send + 'static,
+        land: impl FnOnce(
+            &mut Self,
+            std::io::Result<(T, Option<MTime>)>,
+            &mut Window,
+            &mut Context<Self>,
+        ) + 'static,
+    ) {
+        let Some(f) = self.buffer_mut(id) else {
+            return;
+        };
+        let target = f.path.clone();
+        let host = f.host.clone();
+        f.reload_seq = f.reload_seq.wrapping_add(1);
+        let seq = f.reload_seq;
+        let path = target.clone();
+        HostOps::run_in(
+            host,
+            window,
+            cx,
+            move |h| {
+                let mtime = h.stat(&target)?.mtime;
+                Ok((read(h, &target)?, mtime))
+            },
+            move |app, result: std::io::Result<(T, Option<MTime>)>, window, cx| {
+                let Some(f) = app.buffer_mut(id) else {
+                    return;
+                };
+                if f.reload_seq != seq || f.path != path {
+                    return;
+                }
+                match &result {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        f.conflict = Some(DiskConflict::Deleted);
+                        f.disk_mtime = None;
+                    }
+                    // Unreadable for a moment — mid-write, say — is not a
+                    // reason to touch the buffer; the next change event tries
+                    // again.
+                    Err(e) => log::warn!("editor: reload of {} failed: {e}", f.path.display()),
+                }
+                land(app, result, window, cx);
+                cx.notify();
             },
         );
     }
@@ -2961,6 +3098,7 @@ impl Tty7App {
         self.editor_adopt_orphans(window, cx);
         self.editor_restore_active(window, cx);
         self.editor_record_sessions(cx);
+        self.editor_media_sync(window, cx);
     }
 
     fn editor_adopt_orphans(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3049,7 +3187,7 @@ impl Tty7App {
             move |h| {
                 files
                     .into_iter()
-                    .map(|p| load_file(h, p).ok())
+                    .map(|p| load_file(h, p, false).ok())
                     .collect::<Vec<_>>()
             },
             move |app, loaded: Vec<Option<Loaded>>, window, cx| {
@@ -3332,24 +3470,23 @@ impl Tty7App {
                     .into_any_element()
             }
             Some(f) => {
-                let input = f.input.clone();
                 let id = f.id();
                 let app = cx.entity().downgrade();
-                div()
-                    .id(("editor-body", slot))
-                    .size_full()
-                    .child(
-                        Input::new(&input)
-                            .appearance(false)
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_size(cx.theme().mono_font_size)
-                            .size_full(),
-                    )
-                    .children(self.render_editor_gutter_peek(id, cx))
-                    .context_menu(move |menu, _window, cx| {
-                        Self::editor_body_menu(menu, &app, id, cx)
-                    })
-                    .into_any_element()
+                let body = div().id(("editor-body", slot)).size_full();
+                match &f.media {
+                    Some(view) => body.child(view.clone()),
+                    None => body
+                        .child(
+                            Input::new(&f.input)
+                                .appearance(false)
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_size(cx.theme().mono_font_size)
+                                .size_full(),
+                        )
+                        .children(self.render_editor_gutter_peek(id, cx)),
+                }
+                .context_menu(move |menu, _window, cx| Self::editor_body_menu(menu, &app, id, cx))
+                .into_any_element()
             }
         }
     }
@@ -3649,7 +3786,9 @@ impl Tty7App {
     fn render_code_status_bar(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
         // No path here: the breadcrumbs over the text show where the file is.
         let muted = cx.theme().muted_foreground;
-        let active = self.active_buffer();
+        // Everything here but the problems is about text.
+        let active = self.active_text_buffer();
+        let media = self.active_media();
         let cursor: Option<SharedString> = active.map(|f| {
             let input = f.input.read(cx);
             let pos = input.cursor_position();
@@ -3779,6 +3918,33 @@ impl Tty7App {
                 )
             })
             .when_some(language, |this, l| this.child(div().flex_none().child(l)))
+            .when_some(media, |this, view| {
+                let (dimensions, file_size, zoom) = view.read(cx).readout();
+                let button = |id, label: &'static str, apply: media::ZoomCommand| {
+                    let view = view.clone();
+                    item(id, label.into()).on_click(move |_, _, cx| view.update(cx, apply))
+                };
+                this.child(div().flex_none().child(dimensions))
+                    .child(div().flex_none().child(file_size))
+                    .child(button("status-zoom-out", "−", media::MediaView::zoom_out))
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_features(crate::ui::theme::tabular_figures())
+                            .child(zoom),
+                    )
+                    .child(button("status-zoom-in", "+", media::MediaView::zoom_in))
+                    .child(button(
+                        "status-zoom-fit",
+                        t(L10nKey::EditorImageFit),
+                        media::MediaView::zoom_fit,
+                    ))
+                    .child(button(
+                        "status-zoom-actual",
+                        "100%",
+                        media::MediaView::zoom_actual,
+                    ))
+            })
     }
 
     fn render_editor_empty(&self, cx: &Context<Self>) -> gpui::Div {
@@ -3876,31 +4042,36 @@ impl Tty7App {
                     }),
                 ))
                 .into_any_element(),
-            DiskConflict::Deleted => row
-                .child(message(L10nKey::EditorFileDeletedOnDisk))
-                .child(dialog::button(
-                    "editor-deleted-close",
-                    t(L10nKey::Close),
-                    Tone::Secondary,
-                    true,
-                    rungs,
-                    cx,
-                    cx.listener(move |this, _, _w, cx| {
-                        this.editor_drop_buffer(id, cx);
-                    }),
-                ))
-                .child(dialog::button(
-                    "editor-deleted-save",
-                    t(L10nKey::Save),
-                    Tone::Primary,
-                    true,
-                    rungs,
-                    cx,
-                    cx.listener(move |this, _, window, cx| {
-                        this.editor_save_file(id, false, true, window, cx);
-                    }),
-                ))
-                .into_any_element(),
+            DiskConflict::Deleted => {
+                // A picture has nothing to save it back from.
+                let savable = self.buffer(id).is_some_and(|f| f.media.is_none());
+                row.child(message(L10nKey::EditorFileDeletedOnDisk))
+                    .child(dialog::button(
+                        "editor-deleted-close",
+                        t(L10nKey::Close),
+                        Tone::Secondary,
+                        true,
+                        rungs,
+                        cx,
+                        cx.listener(move |this, _, _w, cx| {
+                            this.editor_drop_buffer(id, cx);
+                        }),
+                    ))
+                    .children(savable.then(|| {
+                        dialog::button(
+                            "editor-deleted-save",
+                            t(L10nKey::Save),
+                            Tone::Primary,
+                            true,
+                            rungs,
+                            cx,
+                            cx.listener(move |this, _, window, cx| {
+                                this.editor_save_file(id, false, true, window, cx);
+                            }),
+                        )
+                    }))
+                    .into_any_element()
+            }
         }
     }
 }
@@ -3917,6 +4088,30 @@ mod tests {
         tty7_core::host::local::LocalHost::new()
             .canonicalize(dir)
             .unwrap()
+    }
+
+    /// Runs what is pending and paints a frame.
+    pub(crate) fn settle(vcx: &mut gpui::VisualTestContext) {
+        vcx.run_until_parked();
+        let _ = vcx.update(|window, cx| window.draw(cx));
+        vcx.run_until_parked();
+    }
+
+    /// Settles until `done`: files are read on a real thread, so this has to
+    /// wait for them to land.
+    pub(crate) fn wait(
+        vcx: &mut gpui::VisualTestContext,
+        done: impl Fn(&mut gpui::VisualTestContext) -> bool,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            vcx.run_until_parked();
+            if done(vcx) {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "never happened");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     /// Handing a file the editor cannot read to the desktop is how a click
@@ -4137,6 +4332,7 @@ mod close_gpui_tests {
     use gpui::{Entity, TestAppContext, VisualTestContext};
 
     use super::nav::gpui_tests::open_rs;
+    use super::tests::settle;
     use super::*;
     use crate::core::actions::CloseActiveTab;
     use crate::ui::app::test_window::harness_with_tabs;
@@ -4146,14 +4342,6 @@ mod close_gpui_tests {
             let code = app.tab_code().expect("the tab is still there");
             (code.visible, code.files.len())
         })
-    }
-
-    /// Runs what is pending and paints a frame: the panel notes whether it
-    /// holds the focus as it is drawn.
-    fn settle(vcx: &mut VisualTestContext) {
-        vcx.run_until_parked();
-        let _ = vcx.update(|window, cx| window.draw(cx));
-        vcx.run_until_parked();
     }
 
     fn terminal_focused(app: &Entity<Tty7App>, vcx: &mut VisualTestContext) -> bool {

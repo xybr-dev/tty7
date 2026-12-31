@@ -45,15 +45,26 @@ use crate::ui::i18n::{L10nKey, t, t_fmt};
 pub(crate) type Gaps = Rc<RefCell<Vec<Bounds<Pixels>>>>;
 
 /// A name alone is not enough: keep text files with misleading names editable.
-pub(super) fn video_type(host: &dyn tty7_core::host::Host, path: &Path) -> Option<&'static str> {
+pub(super) fn video_type(
+    host: &dyn tty7_core::host::Host,
+    path: &Path,
+    size: u64,
+) -> Option<&'static str> {
     if !host.id().is_local() || !available() {
         return None;
     }
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     match ext.as_str() {
         "mp4" | "m4v" | "mov" => {
-            let head = host.read_range(path, 0, 12).ok()?;
-            (head.get(4..8)? == b"ftyp").then_some("video/mp4")
+            let head = host.read_range(path, 0, 16).ok()?;
+            if head.get(4..8)? != b"ftyp" {
+                return None;
+            }
+            let (len, min) = match u32::from_be_bytes(head[..4].try_into().ok()?) {
+                1 => (u64::from_be_bytes(head.get(8..16)?.try_into().ok()?), 24),
+                n => (u64::from(n), 16),
+            };
+            (len >= min && len <= size && len % 4 == 0).then_some("video/mp4")
         }
         "webm" => {
             let head = host.read_range(path, 0, 4).ok()?;
@@ -438,6 +449,8 @@ impl Tty7App {
                 .into_any_element()
             }
             Some(State::Failed(why)) => {
+                let video = f.video.is_some();
+                let host = f.host.id();
                 let path = f.path.clone();
                 let url = f.web.as_ref().map(|w| address::without_userinfo(&w.url));
                 pane.child(
@@ -455,9 +468,16 @@ impl Tty7App {
                         )))
                         .child(
                             Button::new(("editor-page-browser", slot))
-                                .label(t(L10nKey::PanelOpenInBrowser))
-                                .on_click(cx.listener(move |_, _, window, cx| match &url {
+                                .label(t(if video {
+                                    L10nKey::AppMenuOpenLinkWithDefaultApp
+                                } else {
+                                    L10nKey::PanelOpenInBrowser
+                                }))
+                                .on_click(cx.listener(move |app, _, window, cx| match &url {
                                     Some(url) => cx.open_url(url),
+                                    None if video => {
+                                        app.open_outside_the_editor(host, &path, window, cx)
+                                    }
                                     None => Self::open_with(&path, open_in_browser, window, cx),
                                 })),
                         ),

@@ -1298,6 +1298,9 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::EditorPdfFailed => "This PDF couldn't be loaded",
         L10nKey::EditorPdfPageFailed => "This page couldn't be drawn",
         L10nKey::EditorPdfPageSlow => "This page took too long to draw",
+        L10nKey::EditorVideoFailed => {
+            "This video couldn't be played. Right-click the tab to open it in the default app."
+        }
         L10nKey::EditorAudioFailed => "This audio file couldn't be played",
         L10nKey::EditorAudioNoDevice => "No audio device is available",
         L10nKey::EditorAudioPlay => "Play",

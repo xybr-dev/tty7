@@ -1218,6 +1218,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::EditorPdfFailed => "无法加载此 PDF",
         L10nKey::EditorPdfPageFailed => "无法绘制此页面",
         L10nKey::EditorPdfPageSlow => "绘制此页面耗时过长",
+        L10nKey::EditorVideoFailed => "?????????????????????????",
         L10nKey::EditorAudioFailed => "无法播放此音频文件",
         L10nKey::EditorAudioNoDevice => "没有可用的音频设备",
         L10nKey::EditorAudioPlay => "播放",

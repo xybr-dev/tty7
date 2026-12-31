@@ -1368,6 +1368,7 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::EditorPdfFailed => "この PDF を読み込めませんでした",
         L10nKey::EditorPdfPageFailed => "このページを描画できませんでした",
         L10nKey::EditorPdfPageSlow => "このページの描画に時間がかかりすぎました",
+        L10nKey::EditorVideoFailed => "??????????????????????????????????????",
         L10nKey::EditorAudioFailed => "この音声ファイルを再生できませんでした",
         L10nKey::EditorAudioNoDevice => "使用できるオーディオデバイスがありません",
         L10nKey::EditorAudioPlay => "再生",

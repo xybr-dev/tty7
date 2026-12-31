@@ -1022,6 +1022,7 @@ l10n_keys! {
     EditorPdfPageFailed,
     EditorPdfPageSlow,
     EditorAudioFailed,
+    EditorVideoFailed,
     EditorAudioNoDevice,
     EditorAudioPlay,
     EditorAudioPause,

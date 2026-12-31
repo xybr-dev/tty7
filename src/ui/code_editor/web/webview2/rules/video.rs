@@ -1,5 +1,6 @@
 //! A local player and its one media resource. Never put a path into HTML.
 use super::{Host, Method, Path, Reply, Request, SCHEME, Site, header, reply};
+use crate::ui::i18n::{L10nKey, t};
 
 // WebView2 takes a complete response in memory, even on an open-ended seek.
 const CHUNK: u64 = 2 * 1024 * 1024;
@@ -9,8 +10,15 @@ const PLAYER: &str = r#"<!doctype html>
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; media-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
 <style>body{margin:0;background:black}video{width:100vw;height:100vh;display:block}</style>
 <video controls preload="metadata" src="/clip" disablepictureinpicture controlslist="nodownload nofullscreen"></video>
+<p hidden style="color:white;padding:1rem;font:16px system-ui">PLAYER_ERROR</p>
 <script>
 const clip = document.querySelector('video');
+function unavailable() {
+    clip.style.display = 'none';
+    document.querySelector('p').hidden = false;
+}
+clip.addEventListener('error', unavailable);
+if (clip.error) unavailable();
 document.addEventListener('visibilitychange', () => { if (document.hidden) clip.pause(); });
 </script>"#;
 
@@ -70,7 +78,9 @@ pub(super) fn respond_video(
             let body = if head {
                 Vec::new()
             } else {
-                PLAYER.as_bytes().to_vec()
+                PLAYER
+                    .replace("PLAYER_ERROR", t(L10nKey::EditorVideoFailed))
+                    .into_bytes()
             };
             return reply(200, "text/html; charset=utf-8", body);
         }

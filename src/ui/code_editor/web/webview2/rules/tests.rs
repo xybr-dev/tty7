@@ -319,6 +319,11 @@ fn the_private_video_player_can_only_serve_its_own_clip() {
     assert_eq!(tail.body().as_ref(), &[0]);
     let start = get("GET", "/clip", Some("bytes=0-"), &site.origin);
     assert_eq!(start.status(), 206);
-    assert!(start.body().len() <= 2 * 1024 * 1024);
-    assert!(!start.body().is_empty());
+    assert_eq!(start.body().len(), 2 * 1024 * 1024);
+    let next = get("GET", "/clip", Some("bytes=2097152-"), &site.origin);
+    assert_eq!(next.status(), 206);
+    assert_eq!(
+        next.headers()["content-range"],
+        "bytes 2097152-4194303/134217729"
+    );
 }

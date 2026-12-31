@@ -698,7 +698,7 @@ fn load_file(
             &[("path", &path.display().to_string()), ("e", &e.to_string())],
         ))
     })?;
-    if let Some(kind) = web::video_type(h, &path) {
+    if let Some(kind) = web::video_type(h, &path, meta.len) {
         return Ok(Loaded {
             path,
             mtime: meta.mtime,

@@ -170,8 +170,24 @@ have opened `vim` for.
 | <kbd>Esc</kbd> | Back to the terminal |
 
 Files are watched on disk: a change underneath you is picked up, and closing
-with unsaved edits asks before discarding them. Files over 4 MB and anything
-that looks binary are refused with a note rather than opened badly.
+with unsaved edits asks before discarding them. Text files over 4 MB and
+anything else that looks binary are not opened as text.
+
+### Pictures
+
+PNG, JPEG, GIF, WebP, BMP, ICO and TIFF files open in the same panel, as
+pictures. They are recognised by their content, so a text file with an image's
+name still opens as text, and SVG stays text.
+
+A picture starts fitted to the panel, never enlarged past 100%. The status bar
+shows its dimensions, file size and zoom, with buttons for zoom out, zoom in,
+**Fit** and **100%**; <kbd>Ctrl</kbd>+scroll zooms too, and dragging or
+scrolling moves around a picture larger than the panel. Animated GIFs and WebPs
+play, and photos are turned the way their EXIF data says.
+
+A picture is only ever shown: tty7 never writes to it. One that changes on disk
+is reloaded. Pictures over 32 MB or 50 megapixels are not shown, and past 4 MB
+a picture needs its usual extension to be read at all.
 
 ### Where it opens
 

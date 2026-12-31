@@ -30,7 +30,7 @@ use hayro::hayro_syntax::page::Page;
 use hayro::{PixmapSettings, RenderCache, RenderSettings, vello_cpu};
 
 use super::{
-    Info, MAX_TEXTURE_SIDE, MIN_ZOOM, Media, MediaView, Mode, Opened, Sniffed, State,
+    Info, Kind, MAX_TEXTURE_SIDE, MIN_ZOOM, Media, MediaView, Mode, Opened, Sniffed, State,
     enforce_budget,
 };
 use crate::ui::code_editor::Fingerprint;
@@ -141,7 +141,7 @@ pub(super) fn read(path: &Path, bytes: Vec<u8>, decode: bool) -> Sniffed {
         width: 0,
         height: 0,
         file_len: bytes.len() as u64,
-        pdf: true,
+        kind: Kind::Pdf,
     };
     if !decode {
         return Sniffed::Media(Opened { info, media: None });
@@ -151,7 +151,7 @@ pub(super) fn read(path: &Path, bytes: Vec<u8>, decode: bool) -> Sniffed {
             info,
             media: Some(Media::Pdf(document)),
         }),
-        None => Sniffed::UnreadablePdf,
+        None => Sniffed::Unreadable,
     }
 }
 
@@ -1246,7 +1246,10 @@ mod tests {
             else {
                 panic!("{name}");
             };
-            assert!(probed.info.pdf && probed.media.is_none(), "{name}");
+            assert!(
+                probed.info.kind == Kind::Pdf && probed.media.is_none(),
+                "{name}"
+            );
         }
         let mut preamble = b"\0\x01junk\n".to_vec();
         preamble.extend(&bytes);

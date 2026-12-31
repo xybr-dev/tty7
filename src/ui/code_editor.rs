@@ -133,7 +133,8 @@ pub(crate) struct OpenFile {
     pub(crate) conflict: Option<DiskConflict>,
     pub(crate) preview: bool,
     pub(crate) wrap: bool,
-    /// Set for a picture or PDF: shown, never edited or written (see `media`).
+    /// Set for a picture, PDF or audio: shown or played, never edited or
+    /// written (see `media`).
     /// `input` is then empty and never drawn.
     media: Option<Entity<media::MediaView>>,
     /// The rendered Markdown, made the first time the file is previewed and
@@ -705,7 +706,7 @@ fn load_file(
             });
         }
         // Not text to edit, even where its bytes would pass for it.
-        media::Sniffed::UnreadablePdf => return Err(EditorOpenError::NotText(path)),
+        media::Sniffed::Unreadable => return Err(EditorOpenError::NotText(path)),
         media::Sniffed::Other(bytes) => bytes,
     };
     let Some(decoded) = editor_text::decode(&bytes) else {
@@ -743,6 +744,15 @@ fn read_editorconfig(h: &dyn tty7_core::host::Host, path: &Path) -> EditorConfig
         }
     }
     editor_text::editorconfig_for(path, &configs)
+}
+
+/// The file strip's mark for the file that is playing.
+fn playing_mark(cx: &gpui::App) -> Icon {
+    Icon::empty()
+        .path("icons/play.svg")
+        .xsmall()
+        .flex_none()
+        .text_color(cx.theme().muted_foreground)
 }
 
 fn tab_size(indent: Indent) -> TabSize {
@@ -1426,7 +1436,7 @@ impl Tty7App {
         );
         let is_media = media.is_some();
         if let Some(media) = media {
-            self.editor_attach_media(id, media, cx);
+            self.editor_attach_media(id, media, window, cx);
         }
         self.editor_show_in_tab(tab, id, front, window, cx);
         if is_media {
@@ -2527,7 +2537,11 @@ impl Tty7App {
         }
         // Of the rest, only the file's own rows mean anything for a picture.
         if let Some(view) = &f.media {
-            let menu = media::zoom_menu_items(menu, view);
+            let menu = if view.read(cx).is_audio() {
+                menu
+            } else {
+                media::zoom_menu_items(menu, view)
+            };
             return this.editor_file_menu_items(menu, id, app, cx);
         }
         let selected = !f.input.read(cx).selected_range().is_empty();
@@ -3690,6 +3704,10 @@ impl Tty7App {
         let group: SharedString = format!("editor-file-tab-{pos}").into();
         let slot = 16.;
         let muted = cx.theme().muted_foreground;
+        let playing = self
+            .tab_code()
+            .and_then(|c| c.files.get(pos))
+            .is_some_and(|id| self.editor_is_playing(*id, cx));
         let close = div()
             .id(("editor-file-tab-close", pos))
             .role(gpui::Role::Button)
@@ -3726,9 +3744,12 @@ impl Tty7App {
         div()
             .id(("editor-file-tab", pos))
             .role(gpui::Role::Tab)
-            .aria_label(match dirty {
-                true => format!("{name}, {}", t(L10nKey::SettingsUnsaved)),
-                false => name.to_string(),
+            .aria_label(if dirty {
+                format!("{name}, {}", t(L10nKey::SettingsUnsaved))
+            } else if playing {
+                format!("{name}, {}", t(L10nKey::EditorAudioPlaying))
+            } else {
+                name.to_string()
             })
             .aria_selected(active)
             .group(group.clone())
@@ -3755,6 +3776,7 @@ impl Tty7App {
                     ))
                 }),
             })
+            .children(playing.then(|| playing_mark(cx)))
             .child(
                 div()
                     .min_w_0()
@@ -3796,6 +3818,12 @@ impl Tty7App {
                 move |menu, _window, cx| Self::editor_tab_menu(menu, &app, pos, cx)
             })
             .into_any_element()
+    }
+
+    fn editor_is_playing(&self, id: BufferId, cx: &gpui::App) -> bool {
+        self.buffer(id)
+            .and_then(|f| f.media.as_ref())
+            .is_some_and(|view| view.read(cx).audio_playing())
     }
 
     fn render_editor_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -3970,6 +3998,10 @@ impl Tty7App {
             .when_some(language, |this, l| this.child(div().flex_none().child(l)))
             .when_some(media, |this, view| {
                 let (dimensions, file_size, zoom) = view.read(cx).readout();
+                // Audio has its own controls in the pane, and no zoom.
+                if view.read(cx).is_audio() {
+                    return this.child(div().flex_none().child(file_size));
+                }
                 // A PDF's page is also the way to another one.
                 let extent = if view.read(cx).page_position().is_some() {
                     item("status-page", dimensions)

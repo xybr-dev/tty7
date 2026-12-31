@@ -104,6 +104,7 @@ struct PickerRow {
     dir: SharedString,
     dirty: bool,
     front: bool,
+    playing: bool,
 }
 
 impl Tty7App {
@@ -146,6 +147,7 @@ impl Tty7App {
                     dir: dir.into(),
                     dirty: f.dirty,
                     front: Some(id) == front,
+                    playing: self.editor_is_playing(id, cx),
                 })
             })
             .collect()
@@ -446,6 +448,7 @@ impl Tty7App {
                             .text_color(muted)
                             .child(row.dir),
                     )
+                    .children(row.playing.then(|| super::playing_mark(cx)))
                     .child(slot),
             );
         }

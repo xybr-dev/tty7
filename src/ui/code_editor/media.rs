@@ -1,4 +1,5 @@
-//! Files the editor shows rather than edits: pictures, and PDFs (see [`pdf`]).
+//! Files the editor shows rather than edits: pictures, PDFs (see [`pdf`]) and
+//! audio (see `audio`).
 //!
 //! A media file is an ordinary buffer in the strip — it dedupes, splits,
 //! restores and watches like one — with [`OpenFile::media`] set and an empty
@@ -8,6 +9,10 @@
 //! Pixels are held only for what is on screen and a few recently shown files
 //! (see [`PictureCache`]); the rest are decoded again when next drawn.
 
+/// Playing needs ALSA on Linux, which tty7's builds and packages do not have,
+/// so there a stand-in leaves audio to the desktop.
+#[cfg_attr(not(any(windows, target_os = "macos")), path = "media/no_audio.rs")]
+mod audio;
 mod pdf;
 
 use std::io::Cursor;
@@ -49,7 +54,8 @@ const MAX_TEXTURE_SIDE: u32 = 8192;
 const MAX_ANIMATION_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_ANIMATION_FRAMES: usize = 2000;
 
-/// How much decoded picture and PDF the app keeps, what is on screen included.
+/// How much decoded picture, PDF and audio the app keeps, what is on screen or
+/// playing included.
 const CACHE_BYTES: u64 = 256 * 1024 * 1024;
 
 const ZOOM_STEP: f32 = 1.25;
@@ -60,6 +66,8 @@ const MIN_ZOOM: f32 = 0.1;
 pub(super) enum Media {
     Image(Picture),
     Pdf(pdf::Document),
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+    Audio(audio::Track),
 }
 
 impl Media {
@@ -68,6 +76,7 @@ impl Media {
         match self {
             Self::Image(picture) => cx.drop_image(picture.frames.clone(), window),
             Self::Pdf(document) => document.drop_textures(window, cx),
+            Self::Audio(_) => {}
         }
     }
 }
@@ -88,6 +97,14 @@ impl Picture {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    Image,
+    Pdf,
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+    Audio,
+}
+
 /// What a file's header says about it, known without decoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Info {
@@ -95,8 +112,8 @@ pub(super) struct Info {
     width: u32,
     height: u32,
     file_len: u64,
-    /// A PDF has pages rather than one size: `width` and `height` are zero.
-    pdf: bool,
+    /// Only a picture has one size: `width` and `height` are zero for the rest.
+    kind: Kind,
 }
 
 /// A media file as read: what it is, and its content if that was asked for.
@@ -125,29 +142,33 @@ pub(super) fn has_image_extension(path: &Path) -> bool {
 }
 
 /// What a read of a media file may come to. Only the name is known before it,
-/// and a PDF's earns more than a picture's.
+/// and a PDF's or an audio file's earns more than a picture's.
 pub(super) fn read_limit(path: &Path) -> Option<u64> {
     if pdf::has_pdf_extension(path) {
         Some(MAX_PDF_BYTES)
     } else {
-        has_image_extension(path).then_some(MAX_MEDIA_BYTES)
+        audio::read_limit(path).or_else(|| has_image_extension(path).then_some(MAX_MEDIA_BYTES))
     }
 }
 
 /// What a read found in a file's bytes.
 pub(super) enum Sniffed {
     Media(Opened),
-    /// A PDF by its header, but damaged or locked with a password.
-    UnreadablePdf,
-    /// Neither a picture nor a PDF: the bytes, to try as text.
+    /// A PDF or audio by its header, but damaged, or a PDF locked with a
+    /// password.
+    Unreadable,
+    /// None of those: the bytes, to try as text.
     Other(Vec<u8>),
 }
 
-/// Looks for a picture or a PDF. Runs on the host's thread.
+/// Looks for a picture, audio or a PDF. Runs on the host's thread.
 pub(super) fn read_file(path: &Path, bytes: Vec<u8>, decode: bool) -> Sniffed {
     match read(&bytes, decode) {
         Some(opened) => Sniffed::Media(opened),
-        None => pdf::read(path, bytes, decode),
+        None => match audio::read(bytes, decode) {
+            Sniffed::Other(bytes) => pdf::read(path, bytes, decode),
+            found => found,
+        },
     }
 }
 
@@ -207,7 +228,7 @@ fn header(
         width,
         height,
         file_len: bytes.len() as u64,
-        pdf: false,
+        kind: Kind::Image,
     };
     Some((format, decoder, orientation, info))
 }
@@ -412,8 +433,8 @@ impl Default for PictureCache {
 impl Global for PictureCache {}
 
 /// Which pictures to let go of. `loaded` is most recently shown first, as
-/// decoded size and whether it is on screen. What is on screen stays whatever
-/// it comes to; the others are kept, newest first, while they fit beside it.
+/// decoded size and whether it is on screen or playing. That much stays
+/// whatever it comes to; the others are kept, newest first, while they fit beside it.
 fn over_budget(loaded: &[(u64, bool)], budget: u64) -> Vec<usize> {
     let mut held: u64 = loaded.iter().filter(|(_, on)| *on).map(|(b, _)| b).sum();
     let mut full = false;
@@ -447,7 +468,8 @@ fn enforce_budget(mut window: Option<&mut Window>, cx: &mut App) {
         .into_iter()
         .filter_map(|view| {
             let bytes = view.read(cx).held_bytes()?;
-            let shown = on_screen.contains(&view.entity_id());
+            // What is playing counts as on screen: it must not be let go of.
+            let shown = on_screen.contains(&view.entity_id()) || view.read(cx).audio_playing();
             Some((view, bytes, shown))
         })
         .collect();
@@ -493,16 +515,18 @@ enum Mode {
     Image { pan: Point<Pixels> },
     /// A PDF's pages and the place in them.
     Pdf(pdf::View),
+    /// The place in an audio file, and whether it is playing.
+    Audio(audio::View),
 }
 
 impl Mode {
     fn of(info: Info) -> Self {
-        if info.pdf {
-            Self::Pdf(Default::default())
-        } else {
-            Self::Image {
+        match info.kind {
+            Kind::Pdf => Self::Pdf(Default::default()),
+            Kind::Audio => Self::Audio(Default::default()),
+            Kind::Image => Self::Image {
                 pan: Point::default(),
-            }
+            },
         }
     }
 }
@@ -550,6 +574,9 @@ impl MediaView {
         if let Media::Pdf(document) = &mut media {
             self.pdf_adopt(document, cx);
         }
+        if let Media::Audio(track) = &media {
+            self.audio_install(track);
+        }
         self.state = State::Loaded(media);
     }
 
@@ -558,6 +585,7 @@ impl MediaView {
         match &self.state {
             State::Loaded(Media::Image(picture)) => Some(picture.decoded_bytes()),
             State::Loaded(Media::Pdf(document)) => Some(document.held_bytes()),
+            State::Loaded(Media::Audio(track)) => Some(track.held_bytes()),
             _ => None,
         }
     }
@@ -565,8 +593,12 @@ impl MediaView {
     /// Takes what a read found, keeping the zoom and pan. A read of the
     /// header alone leaves the content as it was.
     fn take(&mut self, opened: Opened, window: &mut Window, cx: &mut Context<Self>) {
-        self.info = opened.info;
-        if opened.info.pdf != matches!(self.mode, Mode::Pdf(_)) {
+        // One that started playing while the read was on its way.
+        if self.audio_defer_reload() {
+            return;
+        }
+        let kind = std::mem::replace(&mut self.info, opened.info).kind;
+        if opened.info.kind != kind {
             self.mode = Mode::of(opened.info);
             self.zoom = None;
         }
@@ -608,7 +640,7 @@ impl MediaView {
     fn placement(&self) -> Placement {
         let pan = match self.mode {
             Mode::Image { pan } => pan,
-            Mode::Pdf(_) => Point::default(),
+            Mode::Pdf(_) | Mode::Audio(_) => Point::default(),
         };
         place(
             (self.info.width, self.info.height),
@@ -629,7 +661,13 @@ impl MediaView {
         match self.mode {
             Mode::Pdf(_) => self.pdf_scale(),
             Mode::Image { .. } => self.placement().scale,
+            Mode::Audio(_) => 1.,
         }
+    }
+
+    /// Audio has no size on screen: nothing to zoom or pan, and no extent.
+    pub(super) fn is_audio(&self) -> bool {
+        matches!(self.mode, Mode::Audio(_))
     }
 
     /// What the status bar says: dimensions (for a PDF, the page), file size
@@ -639,6 +677,7 @@ impl MediaView {
             (Mode::Image { .. }, _) => format!("{} × {}", self.info.width, self.info.height),
             (Mode::Pdf(_), Some((page, pages))) => format!("{page} / {pages}"),
             (Mode::Pdf(_), None) => "–".into(),
+            (Mode::Audio(_), _) => String::new(),
         };
         (
             extent.into(),
@@ -652,6 +691,9 @@ impl MediaView {
     fn zoom_to(&mut self, scale: f32, anchor: Point<Pixels>, cx: &mut Context<Self>) {
         if matches!(self.mode, Mode::Pdf(_)) {
             self.pdf_zoom_to(scale, anchor, cx);
+            return;
+        }
+        if self.is_audio() {
             return;
         }
         let now = self.placement();
@@ -680,6 +722,7 @@ impl MediaView {
         match &mut self.mode {
             Mode::Image { pan } => *pan = Point::default(),
             Mode::Pdf(view) => view.centre(),
+            Mode::Audio(_) => {}
         }
         self.pdf_settle(cx);
         cx.notify();
@@ -692,6 +735,9 @@ impl MediaView {
     fn pan_by(&mut self, delta: Point<Pixels>, cx: &mut Context<Self>) {
         if matches!(self.mode, Mode::Pdf(_)) {
             self.pdf_move(delta, cx);
+            return;
+        }
+        if self.is_audio() {
             return;
         }
         let pan = self.placement().pan;
@@ -760,6 +806,7 @@ impl Render for MediaView {
         }
         let scrollbar = self.pdf_scrollbar(cx);
         let pages = self.render_pages(window, cx);
+        let controls = self.audio_render(window, cx);
         let (content, transparent, message) = match &self.state {
             State::Loaded(Media::Image(picture)) => {
                 (Some(picture.frames.clone()), picture.transparent, None)
@@ -767,10 +814,11 @@ impl Render for MediaView {
             State::Loaded(Media::Pdf(document)) if document.is_blank() => {
                 (None, false, Some(L10nKey::EditorPdfFailed))
             }
-            State::Loaded(Media::Pdf(_)) => (None, false, None),
+            State::Loaded(Media::Pdf(_) | Media::Audio(_)) => (None, false, None),
             State::Failed if matches!(self.mode, Mode::Pdf(_)) => {
                 (None, false, Some(L10nKey::EditorPdfFailed))
             }
+            State::Failed if self.is_audio() => (None, false, Some(L10nKey::EditorAudioFailed)),
             State::Failed => (None, false, Some(L10nKey::EditorImageFailed)),
             State::Unloaded | State::Loading => (None, false, Some(L10nKey::PanelLoading)),
         };
@@ -817,6 +865,7 @@ impl Render for MediaView {
             .overflow_hidden()
             .child(measure)
             .children(pages)
+            .children(controls)
             .children(content.map(|frames| {
                 // The id is what lets gpui keep an animation's place.
                 img(frames)
@@ -838,6 +887,7 @@ impl Render for MediaView {
             }))
             .children(scrollbar)
             .on_key_down(cx.listener(Self::pdf_key))
+            .on_key_down(cx.listener(Self::audio_key))
             .on_scroll_wheel(cx.listener(Self::on_scroll))
             .on_mouse_down(
                 MouseButton::Left,
@@ -889,15 +939,26 @@ impl Tty7App {
         &mut self,
         id: BufferId,
         opened: Opened,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let view = cx.new(|cx| MediaView::new(opened, cx));
         cx.default_global::<PictureCache>()
             .recent
             .insert(0, view.downgrade());
-        // The status bar reads the zoom, so it has to follow it. The input
-        // this replaces never changes.
-        let observe = cx.observe(&view, |_, _, cx| cx.notify());
+        // The status bar reads the zoom and the file strip what is playing, so
+        // they have to follow. The input this replaces never changes.
+        let observe = cx.observe_in(&view, window, move |this, view, window, cx| {
+            // The file changed while it was playing, and it has stopped.
+            if view.update(cx, |view, _| view.audio_take_reload()) {
+                this.editor_media_read(id, window, cx);
+            }
+            // Playing kept it from being evicted, wherever it was.
+            if view.read(cx).is_audio() && !view.read(cx).audio_playing() {
+                enforce_budget(Some(window), cx);
+            }
+            cx.notify();
+        });
         if let Some(f) = self.buffer_mut(id) {
             // `photo.md` may hold a picture; there is nothing to render as
             // Markdown.
@@ -966,6 +1027,12 @@ impl Tty7App {
             enforce_budget(Some(window), cx);
         }
         for (id, view) in shown {
+            // A rename moves the buffer's path under the view.
+            if view.read(cx).is_audio()
+                && let Some(name) = self.buffer(id).map(OpenFile::label)
+            {
+                view.update(cx, |view, cx| view.audio_named(name, cx));
+            }
             if matches!(view.read(cx).state, State::Unloaded) {
                 view.update(cx, |view, _| view.state = State::Loading);
                 self.editor_media_read(id, window, cx);
@@ -984,6 +1051,9 @@ impl Tty7App {
         let Some(view) = self.buffer(id).and_then(|f| f.media.clone()) else {
             return;
         };
+        if view.update(cx, |view, _| view.audio_defer_reload()) {
+            return;
+        }
         let state = &view.read(cx).state;
         let decode = !matches!(state, State::Unloaded);
         // A PDF on screen is replaced only by a finished one.
@@ -1000,11 +1070,16 @@ impl Tty7App {
                 }
                 match read_file(path, bytes, decode) {
                     Sniffed::Media(opened) => Ok(opened),
-                    _ => Err(unreadable("not a readable picture or PDF")),
+                    _ => Err(unreadable("not a readable media file")),
                 }
             },
             move |app, result, window, cx| {
                 let Some(f) = app.buffer_mut(id) else {
+                    return;
+                };
+                // Not held while reading: closing the file has to be the end
+                // of the view, which is what stops its audio.
+                let Some(view) = f.media.clone() else {
                     return;
                 };
                 match result {

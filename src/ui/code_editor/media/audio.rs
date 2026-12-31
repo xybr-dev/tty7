@@ -194,7 +194,7 @@ fn table_fits(name: &[u8], table: &[u8]) -> bool {
     // Where the count is, and how long an entry.
     let (at, entry) = match name {
         // One size for every sample needs no entries.
-        b"stsz" if table.get(4..8) != Some(&[0; 4]) => return true,
+        b"stsz" if table.len() >= 12 && table[4..8] != [0; 4] => return true,
         b"stsz" => (8, 4),
         b"stco" => (4, 4),
         b"stts" | b"co64" => (4, 8),
@@ -365,7 +365,7 @@ impl MediaView {
             if view.position > length {
                 view.position = Duration::ZERO;
             }
-            view.ended &= view.position >= length;
+            view.ended = view.position >= length;
         }
     }
 
@@ -898,6 +898,7 @@ mod tests {
         same_size.extend(count(512));
         same_size.extend(count(u32::MAX));
         assert!(table_fits(b"stsz", &same_size));
+        assert!(!table_fits(b"stsz", &same_size[..6]), "cut short");
     }
 
     #[test]

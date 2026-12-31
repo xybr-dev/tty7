@@ -103,10 +103,12 @@ impl Stream {
     /// Decodes on to the next packet that has something to play. `false` at
     /// the end, which is also where a file cut short ends.
     fn fill(&mut self) -> Result<bool, Error> {
+        let mut skipped = None;
         loop {
             let packet = match self.reader.next_packet() {
                 Ok(packet) => packet,
-                Err(e) if is_end(&e) => return Ok(false),
+                // Nothing but bad packets up to the end is damage, not the end.
+                Err(e) if is_end(&e) => return skipped.map_or(Ok(false), Err),
                 Err(e) => return Err(e),
             };
             if packet.track_id() != self.track {
@@ -115,7 +117,10 @@ impl Stream {
             let decoded = match self.decoder.decode(&packet) {
                 Ok(decoded) => decoded,
                 // One bad packet is skipped, as players do.
-                Err(Error::DecodeError(_)) => continue,
+                Err(e @ Error::DecodeError(_)) => {
+                    skipped = Some(e);
+                    continue;
+                }
                 Err(e) => return Err(e),
             };
             let spec = *decoded.spec();

@@ -4522,6 +4522,9 @@ mod replay_tests {
         // pane is not 80x24 on screen, so the real geometry goes down the link
         // and the grid waits for the daemon to echo it back.
         first.resize(TermSize::new(120, 40), 8, 17);
+        // The pane too, directly: input typed below skips the link, and could be
+        // echoed, and recorded at the old size, before the resize gets there.
+        pane.resize(ws(120, 40));
         assert!(
             type_until_echoed(
                 &pane,
@@ -4607,6 +4610,9 @@ mod replay_tests {
 
         let (first_epoch, mut first, first_forward) = attach_client(&pane);
         first.resize(TermSize::new(120, 40), 8, 17);
+        // The pane too, directly: input typed below skips the link, and could be
+        // echoed, and recorded at the old size, before the resize gets there.
+        pane.resize(ws(120, 40));
         assert!(
             type_until_echoed(&pane, b"echo RACED-OUTPUT\r", &first, "RACED-OUTPUT"),
             "the pane never echoed; grid held:\n{}",

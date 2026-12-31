@@ -1,12 +1,14 @@
-//! Files the editor shows rather than edits: today, pictures.
+//! Files the editor shows rather than edits: pictures, and PDFs (see [`pdf`]).
 //!
 //! A media file is an ordinary buffer in the strip — it dedupes, splits,
 //! restores and watches like one — with [`OpenFile::media`] set and an empty
 //! input nobody sees. There is no text behind it, so nothing may ever write it
 //! back: see [`SaveBytes`].
 //!
-//! Pixels are held only for pictures on screen and a few recently shown ones
+//! Pixels are held only for what is on screen and a few recently shown files
 //! (see [`PictureCache`]); the rest are decoded again when next drawn.
+
+mod pdf;
 
 use std::io::Cursor;
 use std::path::Path;
@@ -22,6 +24,8 @@ use gpui_component::ActiveTheme as _;
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use image::metadata::Orientation;
 use image::{AnimationDecoder as _, DynamicImage, ImageDecoder, ImageFormat};
+
+pub(super) use pdf::MAX_PDF_BYTES;
 
 use super::{BufferId, OpenFile};
 use crate::ui::app::Tty7App;
@@ -45,7 +49,7 @@ const MAX_TEXTURE_SIDE: u32 = 8192;
 const MAX_ANIMATION_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_ANIMATION_FRAMES: usize = 2000;
 
-/// How much decoded picture the app keeps, what is on screen included.
+/// How much decoded picture and PDF the app keeps, what is on screen included.
 const CACHE_BYTES: u64 = 256 * 1024 * 1024;
 
 const ZOOM_STEP: f32 = 1.25;
@@ -55,6 +59,17 @@ const MIN_ZOOM: f32 = 0.1;
 /// A decoded file, ready to show.
 pub(super) enum Media {
     Image(Picture),
+    Pdf(pdf::Document),
+}
+
+impl Media {
+    /// Textures live in each window's atlas until told otherwise.
+    fn drop_textures(&mut self, window: Option<&mut Window>, cx: &mut App) {
+        match self {
+            Self::Image(picture) => cx.drop_image(picture.frames.clone(), window),
+            Self::Pdf(document) => document.drop_textures(window, cx),
+        }
+    }
 }
 
 pub(super) struct Picture {
@@ -80,6 +95,8 @@ pub(super) struct Info {
     width: u32,
     height: u32,
     file_len: u64,
+    /// A PDF has pages rather than one size: `width` and `height` are zero.
+    pdf: bool,
 }
 
 /// A media file as read: what it is, and its content if that was asked for.
@@ -105,6 +122,33 @@ fn is_supported(format: ImageFormat) -> bool {
 /// read limit. What it *is* is decided by its content, in [`read`].
 pub(super) fn has_image_extension(path: &Path) -> bool {
     ImageFormat::from_path(path).is_ok_and(is_supported)
+}
+
+/// What a read of a media file may come to. Only the name is known before it,
+/// and a PDF's earns more than a picture's.
+pub(super) fn read_limit(path: &Path) -> Option<u64> {
+    if pdf::has_pdf_extension(path) {
+        Some(MAX_PDF_BYTES)
+    } else {
+        has_image_extension(path).then_some(MAX_MEDIA_BYTES)
+    }
+}
+
+/// What a read found in a file's bytes.
+pub(super) enum Sniffed {
+    Media(Opened),
+    /// A PDF by its header, but damaged or locked with a password.
+    UnreadablePdf,
+    /// Neither a picture nor a PDF: the bytes, to try as text.
+    Other(Vec<u8>),
+}
+
+/// Looks for a picture or a PDF. Runs on the host's thread.
+pub(super) fn read_file(path: &Path, bytes: Vec<u8>, decode: bool) -> Sniffed {
+    match read(&bytes, decode) {
+        Some(opened) => Sniffed::Media(opened),
+        None => pdf::read(path, bytes, decode),
+    }
 }
 
 /// The picture in `bytes`, or `None` for anything else: not an image, a
@@ -163,6 +207,7 @@ fn header(
         width,
         height,
         file_len: bytes.len() as u64,
+        pdf: false,
     };
     Some((format, decoder, orientation, info))
 }
@@ -387,7 +432,7 @@ fn over_budget(loaded: &[(u64, bool)], budget: u64) -> Vec<usize> {
     drop
 }
 
-fn enforce_budget(window: &mut Window, cx: &mut App) {
+fn enforce_budget(mut window: Option<&mut Window>, cx: &mut App) {
     let cache = cx.default_global::<PictureCache>();
     cache.recent.retain(|v| v.upgrade().is_some());
     cache.on_screen.retain(|(app, _)| app.upgrade().is_some());
@@ -401,14 +446,32 @@ fn enforce_budget(window: &mut Window, cx: &mut App) {
     let loaded: Vec<(Entity<MediaView>, u64, bool)> = views
         .into_iter()
         .filter_map(|view| {
-            let bytes = view.read(cx).decoded_bytes()?;
+            let bytes = view.read(cx).held_bytes()?;
             let shown = on_screen.contains(&view.entity_id());
             Some((view, bytes, shown))
         })
         .collect();
-    let sizes: Vec<(u64, bool)> = loaded.iter().map(|(_, b, on)| (*b, *on)).collect();
+    let mut sizes: Vec<(u64, bool)> = loaded.iter().map(|(_, b, on)| (*b, *on)).collect();
+    // Pages scrolled far from go before any file does.
+    let mut excess = sizes
+        .iter()
+        .map(|(b, _)| b)
+        .sum::<u64>()
+        .saturating_sub(budget);
+    for (ix, (view, ..)) in loaded.iter().enumerate().rev() {
+        if excess == 0 {
+            break;
+        }
+        let freed = view.update(cx, |view, cx| {
+            view.pdf_trim(excess, window.as_deref_mut(), cx)
+        });
+        sizes[ix].0 -= freed;
+        excess = excess.saturating_sub(freed);
+    }
     for ix in over_budget(&sizes, budget) {
-        loaded[ix].0.update(cx, |view, cx| view.unload(window, cx));
+        loaded[ix]
+            .0
+            .update(cx, |view, cx| view.unload(window.as_deref_mut(), cx));
     }
 }
 
@@ -424,6 +487,26 @@ enum State {
 /// One of the zoom buttons, as the status bar and the menu both offer them.
 pub(super) type ZoomCommand = fn(&mut MediaView, &mut Context<MediaView>);
 
+/// What differs between the kinds in where the reader has got to.
+enum Mode {
+    /// How far the picture's centre is from the pane's.
+    Image { pan: Point<Pixels> },
+    /// A PDF's pages and the place in them.
+    Pdf(pdf::View),
+}
+
+impl Mode {
+    fn of(info: Info) -> Self {
+        if info.pdf {
+            Self::Pdf(Default::default())
+        } else {
+            Self::Image {
+                pan: Point::default(),
+            }
+        }
+    }
+}
+
 /// One media buffer on screen, with where the reader has got to in it. Held by
 /// the buffer, so zoom and pan survive switching away.
 pub(super) struct MediaView {
@@ -431,8 +514,7 @@ pub(super) struct MediaView {
     state: State,
     /// `None` follows the pane: fit.
     zoom: Option<f32>,
-    /// How far the picture's centre is from the pane's.
-    pan: Point<Pixels>,
+    mode: Mode,
     /// Where the pane was last laid out, in window coordinates.
     bounds: Bounds<Pixels>,
     drag: Option<Point<Pixels>>,
@@ -441,29 +523,41 @@ pub(super) struct MediaView {
 
 impl MediaView {
     fn new(opened: Opened, cx: &mut Context<Self>) -> Self {
-        // The texture lives in each window's atlas until told otherwise, so
-        // it goes when the last handle to the buffer does, however that came
-        // about.
+        // Textures go when the last handle to the buffer does, however that
+        // came about.
         cx.on_release(|this: &mut Self, cx| {
-            if let State::Loaded(Media::Image(picture)) = &this.state {
-                cx.drop_image(picture.frames.clone(), None);
+            if let State::Loaded(media) = &mut this.state {
+                media.drop_textures(None, cx);
             }
         })
         .detach();
-        Self {
+        let mut this = Self {
             info: opened.info,
-            state: opened.media.map_or(State::Unloaded, State::Loaded),
+            state: State::Unloaded,
             zoom: None,
-            pan: Point::default(),
+            mode: Mode::of(opened.info),
             bounds: Bounds::default(),
             drag: None,
             focus: cx.focus_handle(),
+        };
+        if let Some(media) = opened.media {
+            this.install(media, cx);
         }
+        this
     }
 
-    fn decoded_bytes(&self) -> Option<u64> {
+    fn install(&mut self, mut media: Media, cx: &mut Context<Self>) {
+        if let Media::Pdf(document) = &mut media {
+            self.pdf_adopt(document, cx);
+        }
+        self.state = State::Loaded(media);
+    }
+
+    /// What the loaded content weighs against the budget.
+    fn held_bytes(&self) -> Option<u64> {
         match &self.state {
             State::Loaded(Media::Image(picture)) => Some(picture.decoded_bytes()),
+            State::Loaded(Media::Pdf(document)) => Some(document.held_bytes()),
             _ => None,
         }
     }
@@ -472,9 +566,17 @@ impl MediaView {
     /// header alone leaves the content as it was.
     fn take(&mut self, opened: Opened, window: &mut Window, cx: &mut Context<Self>) {
         self.info = opened.info;
-        if let Some(media) = opened.media {
-            self.unload(window, cx);
-            self.state = State::Loaded(media);
+        if opened.info.pdf != matches!(self.mode, Mode::Pdf(_)) {
+            self.mode = Mode::of(opened.info);
+            self.zoom = None;
+        }
+        if let Some(mut media) = opened.media {
+            if let (State::Loaded(Media::Pdf(old)), Media::Pdf(new)) = (&mut self.state, &mut media)
+            {
+                new.inherit(old);
+            }
+            self.unload(Some(window), cx);
+            self.install(media, cx);
         }
         cx.notify();
     }
@@ -487,11 +589,9 @@ impl MediaView {
         }
     }
 
-    fn unload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let State::Loaded(Media::Image(picture)) =
-            std::mem::replace(&mut self.state, State::Unloaded)
-        {
-            cx.drop_image(picture.frames, Some(window));
+    fn unload(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if let State::Loaded(mut media) = std::mem::replace(&mut self.state, State::Unloaded) {
+            media.drop_textures(window, cx);
             cx.notify();
         }
     }
@@ -506,50 +606,82 @@ impl MediaView {
     }
 
     fn placement(&self) -> Placement {
+        let pan = match self.mode {
+            Mode::Image { pan } => pan,
+            Mode::Pdf(_) => Point::default(),
+        };
         place(
             (self.info.width, self.info.height),
             self.bounds.size,
             self.zoom,
-            self.pan,
+            pan,
         )
     }
 
-    /// What the status bar says: dimensions, file size and zoom.
+    /// Moves a picture's pan to `pan`, held to its edges.
+    fn pan_picture(&mut self, pan: Point<Pixels>) {
+        self.mode = Mode::Image { pan };
+        let pan = self.placement().pan;
+        self.mode = Mode::Image { pan };
+    }
+
+    fn scale(&self) -> f32 {
+        match self.mode {
+            Mode::Pdf(_) => self.pdf_scale(),
+            Mode::Image { .. } => self.placement().scale,
+        }
+    }
+
+    /// What the status bar says: dimensions (for a PDF, the page), file size
+    /// and zoom.
     pub(super) fn readout(&self) -> (SharedString, SharedString, SharedString) {
+        let extent = match (&self.mode, self.page_position()) {
+            (Mode::Image { .. }, _) => format!("{} × {}", self.info.width, self.info.height),
+            (Mode::Pdf(_), Some((page, pages))) => format!("{page} / {pages}"),
+            (Mode::Pdf(_), None) => "–".into(),
+        };
         (
-            format!("{} × {}", self.info.width, self.info.height).into(),
+            extent.into(),
             crate::ui::remote_connect::human_bytes(self.info.file_len).into(),
-            format!("{}%", (self.placement().scale * 100.).round()).into(),
+            format!("{}%", (self.scale() * 100.).round()).into(),
         )
     }
 
     /// Zooms to `scale`, keeping what is under `anchor` (from the pane's
     /// centre) where it is.
     fn zoom_to(&mut self, scale: f32, anchor: Point<Pixels>, cx: &mut Context<Self>) {
+        if matches!(self.mode, Mode::Pdf(_)) {
+            self.pdf_zoom_to(scale, anchor, cx);
+            return;
+        }
         let now = self.placement();
         let floor = fit_scale((self.info.width, self.info.height), self.bounds.size).min(MIN_ZOOM);
         let scale = scale.clamp(floor, MAX_ZOOM);
         let ratio = scale / now.scale;
-        self.pan = point(
+        self.zoom = Some(scale);
+        self.pan_picture(point(
             anchor.x - (anchor.x - now.pan.x) * ratio,
             anchor.y - (anchor.y - now.pan.y) * ratio,
-        );
-        self.zoom = Some(scale);
-        self.pan = self.placement().pan;
+        ));
         cx.notify();
     }
 
     pub(super) fn zoom_in(&mut self, cx: &mut Context<Self>) {
-        self.zoom_to(self.placement().scale * ZOOM_STEP, Point::default(), cx);
+        self.zoom_to(self.scale() * ZOOM_STEP, Point::default(), cx);
     }
 
     pub(super) fn zoom_out(&mut self, cx: &mut Context<Self>) {
-        self.zoom_to(self.placement().scale / ZOOM_STEP, Point::default(), cx);
+        self.zoom_to(self.scale() / ZOOM_STEP, Point::default(), cx);
     }
 
+    /// Fit: the whole picture, or a PDF's width.
     pub(super) fn zoom_fit(&mut self, cx: &mut Context<Self>) {
         self.zoom = None;
-        self.pan = Point::default();
+        match &mut self.mode {
+            Mode::Image { pan } => *pan = Point::default(),
+            Mode::Pdf(view) => view.centre(),
+        }
+        self.pdf_settle(cx);
         cx.notify();
     }
 
@@ -558,8 +690,12 @@ impl MediaView {
     }
 
     fn pan_by(&mut self, delta: Point<Pixels>, cx: &mut Context<Self>) {
-        self.pan = point(self.pan.x + delta.x, self.pan.y + delta.y);
-        self.pan = self.placement().pan;
+        if matches!(self.mode, Mode::Pdf(_)) {
+            self.pdf_move(delta, cx);
+            return;
+        }
+        let pan = self.placement().pan;
+        self.pan_picture(point(pan.x + delta.x, pan.y + delta.y));
         cx.notify();
     }
 
@@ -582,7 +718,7 @@ impl MediaView {
         }
         let centre = self.bounds.center();
         let anchor = point(event.position.x - centre.x, event.position.y - centre.y);
-        self.zoom_to(self.placement().scale * ZOOM_STEP.powf(steps), anchor, cx);
+        self.zoom_to(self.scale() * ZOOM_STEP.powf(steps), anchor, cx);
     }
 }
 
@@ -617,12 +753,23 @@ fn checkerboard(image: Bounds<Pixels>, pane: Bounds<Pixels>, window: &mut Window
 }
 
 impl Render for MediaView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let placement = self.placement();
-        self.pan = placement.pan;
+        if let Mode::Image { pan } = &mut self.mode {
+            *pan = placement.pan;
+        }
+        let scrollbar = self.pdf_scrollbar(cx);
+        let pages = self.render_pages(window, cx);
         let (content, transparent, message) = match &self.state {
             State::Loaded(Media::Image(picture)) => {
                 (Some(picture.frames.clone()), picture.transparent, None)
+            }
+            State::Loaded(Media::Pdf(document)) if document.is_blank() => {
+                (None, false, Some(L10nKey::EditorPdfFailed))
+            }
+            State::Loaded(Media::Pdf(_)) => (None, false, None),
+            State::Failed if matches!(self.mode, Mode::Pdf(_)) => {
+                (None, false, Some(L10nKey::EditorPdfFailed))
             }
             State::Failed => (None, false, Some(L10nKey::EditorImageFailed)),
             State::Unloaded | State::Loading => (None, false, Some(L10nKey::PanelLoading)),
@@ -636,6 +783,10 @@ impl Render for MediaView {
                 cx.defer(move |cx| {
                     let _ = view.update(cx, |this, cx| {
                         if this.bounds != bounds {
+                            // A new width is a new fit, and so a new scale.
+                            if this.bounds.size != bounds.size {
+                                this.pdf_settle(cx);
+                            }
                             this.bounds = bounds;
                             cx.notify();
                         }
@@ -665,6 +816,7 @@ impl Render for MediaView {
             .size_full()
             .overflow_hidden()
             .child(measure)
+            .children(pages)
             .children(content.map(|frames| {
                 // The id is what lets gpui keep an animation's place.
                 img(frames)
@@ -684,6 +836,8 @@ impl Render for MediaView {
                     .text_color(cx.theme().muted_foreground)
                     .child(t(key))
             }))
+            .children(scrollbar)
+            .on_key_down(cx.listener(Self::pdf_key))
             .on_scroll_wheel(cx.listener(Self::on_scroll))
             .on_mouse_down(
                 MouseButton::Left,
@@ -759,7 +913,7 @@ impl Tty7App {
         // What is on screen is brought up to date first, or a picture opened in
         // front would pass for a hidden one.
         self.editor_media_sync(window, cx);
-        enforce_budget(window, cx);
+        enforce_budget(Some(window), cx);
     }
 
     /// The active buffer's media, when it is one.
@@ -809,7 +963,7 @@ impl Tty7App {
                     }
                 });
             }
-            enforce_budget(window, cx);
+            enforce_budget(Some(window), cx);
         }
         for (id, view) in shown {
             if matches!(view.read(cx).state, State::Unloaded) {
@@ -830,16 +984,24 @@ impl Tty7App {
         let Some(view) = self.buffer(id).and_then(|f| f.media.clone()) else {
             return;
         };
-        let decode = !matches!(view.read(cx).state, State::Unloaded);
+        let state = &view.read(cx).state;
+        let decode = !matches!(state, State::Unloaded);
+        // A PDF on screen is replaced only by a finished one.
+        let replacing = matches!(state, State::Loaded(Media::Pdf(_)));
         self.editor_read_again(
             id,
             window,
             cx,
             move |h, path| {
-                let bytes = h.read_file(path, MAX_MEDIA_BYTES)?;
-                self::read(&bytes, decode).ok_or_else(|| {
-                    std::io::Error::new(std::io::ErrorKind::InvalidData, "not a readable picture")
-                })
+                let unreadable = |why| std::io::Error::new(std::io::ErrorKind::InvalidData, why);
+                let bytes = h.read_file(path, read_limit(path).unwrap_or(MAX_MEDIA_BYTES))?;
+                if replacing && !pdf::is_complete(&bytes) {
+                    return Err(unreadable("an unfinished PDF"));
+                }
+                match read_file(path, bytes, decode) {
+                    Sniffed::Media(opened) => Ok(opened),
+                    _ => Err(unreadable("not a readable picture or PDF")),
+                }
             },
             move |app, result, window, cx| {
                 let Some(f) = app.buffer_mut(id) else {
@@ -850,7 +1012,7 @@ impl Tty7App {
                         f.disk_mtime = mtime;
                         f.conflict = None;
                         view.update(cx, |view, cx| view.take(opened, window, cx));
-                        enforce_budget(window, cx);
+                        enforce_budget(Some(window), cx);
                     }
                     Err(_) => view.update(cx, |view, cx| view.fail(cx)),
                 }
@@ -1229,24 +1391,24 @@ mod gpui_tests {
         std::fs::metadata(file).unwrap().modified().unwrap()
     }
 
-    fn png(width: u32) -> Vec<u8> {
+    pub(super) fn png(width: u32) -> Vec<u8> {
         let red = RgbImage::from_pixel(width, 6, Rgb([200, 10, 30]));
         encoded(DynamicImage::ImageRgb8(red), ImageFormat::Png)
     }
 
-    fn fixture(name: &str, bytes: &[u8]) -> (tempfile::TempDir, PathBuf) {
+    pub(super) fn fixture(name: &str, bytes: &[u8]) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let file = crate::ui::code_editor::tests::test_real_dir(dir.path()).join(name);
         std::fs::write(&file, bytes).unwrap();
         (dir, file)
     }
 
-    fn view_of(app: &Entity<Tty7App>, vcx: &mut VisualTestContext) -> Entity<MediaView> {
+    pub(super) fn view_of(app: &Entity<Tty7App>, vcx: &mut VisualTestContext) -> Entity<MediaView> {
         app.read_with(vcx, |app, _| app.active_media().expect("media"))
     }
 
     fn loaded(view: &Entity<MediaView>, vcx: &mut VisualTestContext) -> bool {
-        view.read_with(vcx, |v, _| v.decoded_bytes().is_some())
+        view.read_with(vcx, |v, _| v.held_bytes().is_some())
     }
 
     fn open_on(
@@ -1268,7 +1430,11 @@ mod gpui_tests {
         app.read_with(vcx, |app, _| app.active_buffer().unwrap().id())
     }
 
-    fn open(app: &Entity<Tty7App>, vcx: &mut VisualTestContext, path: &Path) -> BufferId {
+    pub(super) fn open(
+        app: &Entity<Tty7App>,
+        vcx: &mut VisualTestContext,
+        path: &Path,
+    ) -> BufferId {
         open_on(app, vcx, None, path)
     }
 
@@ -1292,8 +1458,12 @@ mod gpui_tests {
 
     #[gpui::test]
     fn no_save_command_ever_writes_a_picture(cx: &mut TestAppContext) {
-        let bytes = png(8);
-        let (_dir, file) = fixture("shot.png", &bytes);
+        never_written(cx, "shot.png", png(8));
+    }
+
+    /// Asks for every kind of save on a media file and checks nothing moved.
+    pub(super) fn never_written(cx: &mut TestAppContext, name: &str, bytes: Vec<u8>) {
+        let (_dir, file) = fixture(name, &bytes);
         age(&file, 0);
         let written = mtime(&file);
         let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
@@ -1414,7 +1584,10 @@ mod gpui_tests {
         vcx.simulate_mouse_down(from, MouseButton::Left, none);
         vcx.simulate_mouse_move(to, MouseButton::Left, none);
         vcx.simulate_mouse_up(to, MouseButton::Left, none);
-        assert_eq!(view.read_with(&vcx, |v, _| v.pan), point(px(-40.), px(0.)));
+        assert_eq!(
+            view.read_with(&vcx, |v, _| v.placement().pan),
+            point(px(-40.), px(0.))
+        );
         assert!(app.update_in(&mut vcx, |app, window, cx| {
             app.editor_panel_has_focus(window, cx)
         }));
@@ -1482,6 +1655,37 @@ mod gpui_tests {
         assert!(!file.exists(), "closing does not bring it back");
     }
 
+    /// Puts `state` back into the first tab as a relaunch would, waits for the
+    /// file in front, and gives the views in strip order.
+    pub(super) fn restore(
+        app: &Entity<Tty7App>,
+        vcx: &mut VisualTestContext,
+        state: TabEditor,
+    ) -> (tty7_core::core::machine::TabId, Vec<Entity<MediaView>>) {
+        let tab = app.read_with(vcx, |app, _| app.tabs[0].tree_id.get());
+        vcx.update(|_, cx| editor_session::put(cx, tab, state));
+        app.update_in(vcx, |app, window, cx| {
+            app.editor.restored.remove(&tab);
+            app.editor_restore_active(window, cx);
+        });
+        wait(vcx, |vcx| {
+            settle(vcx);
+            app.read_with(vcx, |app, cx| {
+                app.active_media()
+                    .is_some_and(|v| v.read(cx).held_bytes().is_some())
+            })
+        });
+        let views = app.read_with(vcx, |app, _| {
+            app.tab_code()
+                .unwrap()
+                .files
+                .iter()
+                .map(|id| app.buffer(*id).unwrap().media.clone().unwrap())
+                .collect()
+        });
+        (tab, views)
+    }
+
     #[gpui::test]
     fn only_what_is_shown_is_decoded_and_only_so_much_is_kept(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
@@ -1501,27 +1705,7 @@ mod gpui_tests {
             visible: true,
             split: None,
         };
-        let tab = app.read_with(&vcx, |app, _| app.tabs[0].tree_id.get());
-        vcx.update(|_, cx| editor_session::put(cx, tab, state.clone()));
-        app.update_in(&mut vcx, |app, window, cx| {
-            app.editor.restored.remove(&tab);
-            app.editor_restore_active(window, cx);
-        });
-        wait(&mut vcx, |vcx| {
-            settle(vcx);
-            app.read_with(vcx, |app, cx| {
-                app.active_media()
-                    .is_some_and(|v| v.read(cx).decoded_bytes().is_some())
-            })
-        });
-        let views: Vec<Entity<MediaView>> = app.read_with(&vcx, |app, _| {
-            app.tab_code()
-                .unwrap()
-                .files
-                .iter()
-                .map(|id| app.buffer(*id).unwrap().media.clone().unwrap())
-                .collect()
-        });
+        let (tab, views) = restore(&app, &mut vcx, state.clone());
         let held = |vcx: &mut VisualTestContext| -> Vec<bool> {
             views.iter().map(|v| loaded(v, vcx)).collect()
         };

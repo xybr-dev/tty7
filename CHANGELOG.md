@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **PDFs open in the built-in editor** — every page in one scroll, in an
+  editor tab instead of being handed to the desktop, including files on a
+  remote machine or over SFTP. It fits the panel's width, zooms with
+  Ctrl+scroll or the status bar, pans by dragging, scrolls with the arrow,
+  Page Up/Down, Home and End keys, and jumps to a page from the status bar. A
+  PDF rebuilt on disk reloads where you were (SFTP files are not watched) and
+  is never written to. Password-protected PDFs still go to the desktop.
+
 - **Pictures open in the built-in editor** — PNG, JPEG, GIF, WebP, BMP, ICO
   and TIFF files show in an editor tab instead of being handed to the desktop,
   including files on a remote machine or over SFTP. The picture fits the panel,

@@ -64,6 +64,16 @@ impl Fingerprint {
         Self::of_chunks(text.len(), std::iter::once(text))
     }
 
+    fn of_bytes(bytes: &[u8]) -> Self {
+        use std::hash::Hasher as _;
+        let mut hasher = std::hash::DefaultHasher::new();
+        hasher.write(bytes);
+        Self {
+            len: bytes.len(),
+            hash: hasher.finish(),
+        }
+    }
+
     fn of_chunks<'a>(len: usize, chunks: impl Iterator<Item = &'a str>) -> Self {
         use std::hash::Hasher as _;
         // SipHash buffers its input, so the same bytes hash the same however
@@ -123,7 +133,7 @@ pub(crate) struct OpenFile {
     pub(crate) conflict: Option<DiskConflict>,
     pub(crate) preview: bool,
     pub(crate) wrap: bool,
-    /// Set for a picture: shown, never edited or written (see `media`).
+    /// Set for a picture or PDF: shown, never edited or written (see `media`).
     /// `input` is then empty and never drawn.
     media: Option<Entity<media::MediaView>>,
     /// The rendered Markdown, made the first time the file is previewed and
@@ -312,6 +322,8 @@ struct SaveWaiter {
 
 enum BarKind {
     GoToLine,
+    /// A page of the PDF in front.
+    GoToPage,
     SaveAs {
         id: BufferId,
         then_close: bool,
@@ -663,13 +675,9 @@ fn load_file(
             &[("path", &path.display().to_string()), ("e", &e.to_string())],
         ))
     })?;
-    // Only a name that promises a picture is worth reading past the text
-    // limit: the host has no way to read just the start of a file.
-    let limit = if media::has_image_extension(&path) {
-        media::MAX_MEDIA_BYTES
-    } else {
-        MAX_FILE_BYTES
-    };
+    // Only a name that promises a picture or a PDF is worth reading past the
+    // text limit: the host has no way to read just the start of a file.
+    let limit = media::read_limit(&path).unwrap_or(MAX_FILE_BYTES);
     let too_large = || {
         EditorOpenError::Message(t_fmt(
             L10nKey::EditorFileTooLarge,
@@ -688,13 +696,18 @@ fn load_file(
             &[("path", &path.display().to_string()), ("e", &e.to_string())],
         ))
     })?;
-    if let Some(media) = media::read(&bytes, decode) {
-        return Ok(Loaded {
-            path,
-            mtime: meta.mtime,
-            content: Content::Media(media),
-        });
-    }
+    let bytes = match media::read_file(&path, bytes, decode) {
+        media::Sniffed::Media(media) => {
+            return Ok(Loaded {
+                path,
+                mtime: meta.mtime,
+                content: Content::Media(media),
+            });
+        }
+        // Not text to edit, even where its bytes would pass for it.
+        media::Sniffed::UnreadablePdf => return Err(EditorOpenError::NotText(path)),
+        media::Sniffed::Other(bytes) => bytes,
+    };
     let Some(decoded) = editor_text::decode(&bytes) else {
         return Err(EditorOpenError::NotText(path));
     };
@@ -2197,6 +2210,16 @@ impl Tty7App {
                     &[("total", &total.to_string())],
                 )
             }
+            BarKind::GoToPage => {
+                let total = self
+                    .active_media()
+                    .and_then(|v| v.read(cx).page_position())
+                    .map_or(1, |(_, total)| total);
+                t_fmt(
+                    L10nKey::EditorGoToPagePlaceholder,
+                    &[("total", &total.to_string())],
+                )
+            }
             BarKind::SaveAs { .. } => t(L10nKey::EditorSaveAsPlaceholder).to_string(),
             BarKind::Rename { .. } => t_fmt(L10nKey::LspRenamePlaceholder, &[("name", &initial)]),
         };
@@ -2216,7 +2239,7 @@ impl Tty7App {
                     InputEvent::Blur => {
                         if matches!(
                             this.editor.bar.as_ref().map(|b| &b.kind),
-                            Some(BarKind::GoToLine | BarKind::Rename { .. })
+                            Some(BarKind::GoToLine | BarKind::GoToPage | BarKind::Rename { .. })
                         ) {
                             this.editor.bar = None;
                             cx.notify();
@@ -2236,6 +2259,11 @@ impl Tty7App {
     }
 
     pub(crate) fn editor_go_to_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A PDF has pages where a file has lines, under the same command.
+        if self.code_panel_visible() && self.active_media().is_some() {
+            self.editor_go_to_page(window, cx);
+            return;
+        }
         if !self.editor_can_dispatch() {
             return;
         }
@@ -2246,6 +2274,18 @@ impl Tty7App {
             f.preview = false;
         }
         self.editor_open_bar(BarKind::GoToLine, String::new(), window, cx);
+    }
+
+    fn editor_go_to_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A picture has no pages, nor has a PDF still loading.
+        if self
+            .active_media()
+            .and_then(|v| v.read(cx).page_position())
+            .is_none()
+        {
+            return;
+        }
+        self.editor_open_bar(BarKind::GoToPage, String::new(), window, cx);
     }
 
     fn editor_close_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2279,6 +2319,15 @@ impl Tty7App {
                     character: column - 1,
                 };
                 place_cursor(input, position, CURSOR_SCROLL_ATTEMPTS, window, cx);
+            }
+            BarKind::GoToPage => {
+                let Ok(page) = text.trim().parse() else {
+                    return;
+                };
+                self.editor_close_bar(window, cx);
+                if let Some(view) = self.active_media() {
+                    view.update(cx, |view, cx| view.go_to_page(page, cx));
+                }
             }
             BarKind::Rename { id, offset } => {
                 let name = text.trim().to_string();
@@ -3753,6 +3802,7 @@ impl Tty7App {
         let bar = self.editor.bar.as_ref()?;
         let label = match bar.kind {
             BarKind::GoToLine => t(L10nKey::EditorGoToLine),
+            BarKind::GoToPage => t(L10nKey::EditorGoToPage),
             BarKind::SaveAs { .. } => t(L10nKey::EditorSaveAs),
             BarKind::Rename { .. } => t(L10nKey::LspRenameSymbol),
         };
@@ -3920,11 +3970,21 @@ impl Tty7App {
             .when_some(language, |this, l| this.child(div().flex_none().child(l)))
             .when_some(media, |this, view| {
                 let (dimensions, file_size, zoom) = view.read(cx).readout();
+                // A PDF's page is also the way to another one.
+                let extent = if view.read(cx).page_position().is_some() {
+                    item("status-page", dimensions)
+                        .font_features(crate::ui::theme::tabular_figures())
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.editor_go_to_page(window, cx)),
+                        )
+                } else {
+                    div().id("status-extent").flex_none().child(dimensions)
+                };
                 let button = |id, label: &'static str, apply: media::ZoomCommand| {
                     let view = view.clone();
                     item(id, label.into()).on_click(move |_, _, cx| view.update(cx, apply))
                 };
-                this.child(div().flex_none().child(dimensions))
+                this.child(extent)
                     .child(div().flex_none().child(file_size))
                     .child(button("status-zoom-out", "−", media::MediaView::zoom_out))
                     .child(

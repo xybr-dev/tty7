@@ -758,6 +758,7 @@ impl Render for MediaView {
         if let Mode::Image { pan } = &mut self.mode {
             *pan = placement.pan;
         }
+        let scrollbar = self.pdf_scrollbar(cx);
         let pages = self.render_pages(window, cx);
         let (content, transparent, message) = match &self.state {
             State::Loaded(Media::Image(picture)) => {
@@ -835,6 +836,7 @@ impl Render for MediaView {
                     .text_color(cx.theme().muted_foreground)
                     .child(t(key))
             }))
+            .children(scrollbar)
             .on_key_down(cx.listener(Self::pdf_key))
             .on_scroll_wheel(cx.listener(Self::on_scroll))
             .on_mouse_down(

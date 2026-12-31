@@ -7,19 +7,23 @@
 //! thread cannot be killed, so one that overruns is left to itself and its
 //! content gets no other meanwhile (see [`STUCK`]).
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, KeyDownEvent, Pixels, Point, RenderImage, Task, Window, div, img, px,
+    AnyElement, App, Context, KeyDownEvent, Pixels, Point, RenderImage, Size, Task, Window, div,
+    img, point, px, size,
 };
 use gpui_component::ActiveTheme as _;
+use gpui_component::scroll::{Scrollbar, ScrollbarHandle};
 use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_syntax::Pdf;
 use hayro::hayro_syntax::page::Page;
@@ -417,6 +421,38 @@ pub(super) struct View {
     at: Option<(usize, f32)>,
     /// How far the pages' centre is from the pane's.
     pan_x: f32,
+    bar: Bar,
+}
+
+/// The scrollbar's end of the pages, which are laid out here and not in a
+/// `ScrollHandle`: where they are, and where a drag asked for. The bar runs
+/// from a mouse handler, so the next render does the moving.
+#[derive(Clone, Default)]
+struct Bar(Rc<Cell<Scrolled>>);
+
+#[derive(Clone, Copy, Default)]
+struct Scrolled {
+    offset: Point<Pixels>,
+    content: Size<Pixels>,
+    asked: bool,
+}
+
+impl ScrollbarHandle for Bar {
+    fn offset(&self) -> Point<Pixels> {
+        self.0.get().offset
+    }
+
+    fn set_offset(&self, offset: Point<Pixels>) {
+        self.0.set(Scrolled {
+            offset,
+            asked: true,
+            ..self.0.get()
+        });
+    }
+
+    fn content_size(&self) -> Size<Pixels> {
+        self.0.get().content
+    }
 }
 
 impl View {
@@ -534,9 +570,13 @@ impl Layout {
             .unwrap_or(first.min(self.tops.len() - 1))
     }
 
+    /// How far the pages can go to either side.
+    fn reach(&self) -> f32 {
+        ((self.width - self.pane.0) / 2.).max(0.)
+    }
+
     fn hold_x(&self, pan: f32) -> f32 {
-        let reach = ((self.width - self.pane.0) / 2.).max(0.);
-        pan.clamp(-reach, reach)
+        pan.clamp(-self.reach(), self.reach())
     }
 
     /// Where a page goes in the pane, as left, top, width and height. A
@@ -862,6 +902,32 @@ impl MediaView {
             }
         }
         freed
+    }
+
+    /// The scrollbars, after moving the pages to where a drag of one asked.
+    pub(super) fn pdf_scrollbar(&mut self, cx: &mut Context<Self>) -> Option<Scrollbar> {
+        let Mode::Pdf(view) = &self.mode else {
+            return None;
+        };
+        let bar = view.bar.clone();
+        let (layout, ..) = self.layout()?;
+        let Scrolled { offset, asked, .. } = bar.0.get();
+        if asked {
+            self.scroll_to(&layout, -f32::from(offset.y));
+            self.pan_to(layout.hold_x(layout.reach() + f32::from(offset.x)));
+            // The status bar was drawn before this and has the old page.
+            let view = cx.entity().downgrade();
+            cx.defer(move |cx| {
+                let _ = view.update(cx, |_, cx| cx.notify());
+            });
+        }
+        let (layout, y, x) = self.layout()?;
+        bar.0.set(Scrolled {
+            offset: point(px(x - layout.reach()), px(-y)),
+            content: size(px(layout.width), px(layout.height)),
+            asked: false,
+        });
+        Some(Scrollbar::new(&bar).id("editor-pdf-scrollbar"))
     }
 
     /// The pages in view, and a request for whatever they are still missing.
@@ -1391,6 +1457,50 @@ mod tests {
         assert!(moved > 0.);
         vcx.simulate_keystrokes("pageup up");
         assert_eq!(view.read_with(&vcx, |v, _| v.layout().unwrap().1), 0.);
+    }
+
+    #[gpui::test]
+    fn the_scrollbar_follows_the_pages_and_moves_them(cx: &mut TestAppContext) {
+        let (_dir, _file, _app, mut vcx, view) = start(cx, &tall(5, 209));
+        settle(&mut vcx);
+        let bar = view.read_with(&vcx, |v, _| match &v.mode {
+            Mode::Pdf(view) => view.bar.clone(),
+            _ => panic!("not a PDF"),
+        });
+        let place = |vcx: &mut VisualTestContext| {
+            view.read_with(vcx, |v, _| {
+                let (layout, y, x) = v.layout().unwrap();
+                (y, x, layout.max_y(), layout.reach())
+            })
+        };
+        let (y, _, max_y, _) = place(&mut vcx);
+        assert_eq!((y, bar.offset().y), (0., px(0.)));
+
+        view.update(&mut vcx, |v, cx| v.go_to_page(3, cx));
+        settle(&mut vcx);
+        assert!((f32::from(bar.offset().y) + place(&mut vcx).0).abs() < 0.1);
+
+        let drag = |vcx: &mut VisualTestContext, to: Point<Pixels>| {
+            view.update(vcx, |_, cx| {
+                bar.set_offset(to);
+                cx.notify();
+            });
+            settle(vcx);
+        };
+        drag(&mut vcx, point(px(0.), px(-max_y)));
+        assert_eq!(page(&view, &mut vcx), "5 / 5");
+        assert!((place(&mut vcx).0 - max_y).abs() < 0.1);
+
+        // Zoomed in it goes sideways too, from one edge to the other.
+        view.update(&mut vcx, |v, cx| v.zoom_to(3., Point::default(), cx));
+        settle(&mut vcx);
+        let reach = place(&mut vcx).3;
+        assert!(reach > 0.);
+        let down = bar.offset().y;
+        drag(&mut vcx, point(px(0.), down));
+        assert!((place(&mut vcx).1 - reach).abs() < 0.1, "the left edge");
+        drag(&mut vcx, point(px(-2. * reach), down));
+        assert!((place(&mut vcx).1 + reach).abs() < 0.1, "the right edge");
     }
 
     #[gpui::test]

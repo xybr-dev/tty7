@@ -5,7 +5,7 @@
 //! a time — whichever is most wanted then — so there is no queue of pages that
 //! have since scrolled away. hayro warns that a hostile file can hang it: a
 //! thread cannot be killed, so one that overruns is left to itself and its
-//! content is never given another (see [`STUCK`]).
+//! content gets no other meanwhile (see [`STUCK`]).
 
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
@@ -64,16 +64,33 @@ const CACHE_PAGES: usize = 64;
 /// Each page's size in points, upright.
 type Sizes = Arc<Vec<(f32, f32)>>;
 /// Content that overran, with its page sizes if it got as far as having them.
-/// App-wide and for good: closing and reopening a file must not start a second
-/// thread beside the one still stuck on it.
+/// App-wide, and for as long as the thread is at it: closing and reopening a
+/// file must not start a second one beside it. One that was only slow, on a
+/// machine short of memory say, takes its entry back when it ends.
 static STUCK: Mutex<Vec<(Fingerprint, Sizes)>> = Mutex::new(Vec::new());
 
-fn mark_stuck(print: Fingerprint, sizes: Sizes) {
-    log::warn!("editor: a PDF took too long and will not be drawn again");
-    STUCK
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .push((print, sizes));
+/// Notes that a worker overran, unless `done` says it just made it. Asked under
+/// the lock, so an entry cannot be added after the worker took its own back.
+fn mark_stuck(print: Fingerprint, sizes: Sizes, done: impl Fn() -> bool) -> bool {
+    let mut stuck = STUCK.lock().unwrap_or_else(PoisonError::into_inner);
+    if done() {
+        return false;
+    }
+    log::warn!("editor: a PDF took too long and is given up on");
+    stuck.push((print, sizes));
+    true
+}
+
+/// Held by a worker's thread, to clear its entry in [`STUCK`] when it ends.
+struct Unstick(Fingerprint);
+
+impl Drop for Unstick {
+    fn drop(&mut self) {
+        STUCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(print, _)| *print != self.0);
+    }
 }
 
 pub(super) fn has_pdf_extension(path: &Path) -> bool {
@@ -241,18 +258,19 @@ impl Document {
             document.worker = Arc::downgrade(&token);
             token
         };
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("tty7-pdf".into())
             .spawn(move || {
                 #[cfg(test)]
                 let _alive = token;
+                let _unstick = Unstick(print);
                 work(print, data, opened, job_queue, reply);
             })
             .ok()?;
         match sizes.recv_timeout(TIMEOUT) {
             Ok(sizes) => document.sizes = sizes,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                mark_stuck(print, Sizes::default());
+                mark_stuck(print, Sizes::default(), || thread.is_finished());
                 return None;
             }
             // Would not parse: the worker hung up without sizes.
@@ -690,8 +708,7 @@ impl MediaView {
         // Detached: it has to fire even if the document is let go meanwhile.
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(TIMEOUT).await;
-            if !done.load(Ordering::SeqCst) {
-                mark_stuck(print, sizes);
+            if mark_stuck(print, sizes, || done.load(Ordering::SeqCst)) {
                 let _ = this.update(cx, |view, cx| view.stuck(&done, page, cx));
             }
         })
@@ -1449,7 +1466,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_page_that_hangs_is_given_up_on_and_never_tried_again(cx: &mut TestAppContext) {
+    fn a_page_that_hangs_is_not_tried_again_until_its_thread_ends(cx: &mut TestAppContext) {
         let bytes = tall(3, 107);
         let release = hang(&bytes, 0);
         let (_dir, file, app, mut vcx, view) = opening(cx, &bytes);
@@ -1475,8 +1492,16 @@ mod tests {
             "no second thread"
         );
 
+        // Only slow after all: once its thread has ended the file can be drawn.
         release.store(true, Ordering::SeqCst);
         until(&mut vcx, |_| stuck.upgrade().is_none());
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.editor_close_file(0, window, cx)
+        });
+        settle(&mut vcx);
+        open(&app, &mut vcx, &file);
+        let recovered = view_of(&app, &mut vcx);
+        until(&mut vcx, |vcx| drawn(&recovered, vcx).contains(&0));
     }
 
     #[gpui::test]

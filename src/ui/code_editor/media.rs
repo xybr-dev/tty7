@@ -66,6 +66,7 @@ const MIN_ZOOM: f32 = 0.1;
 pub(super) enum Media {
     Image(Picture),
     Pdf(pdf::Document),
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     Audio(audio::Track),
 }
 
@@ -100,6 +101,7 @@ impl Picture {
 pub(super) enum Kind {
     Image,
     Pdf,
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     Audio,
 }
 

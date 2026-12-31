@@ -290,6 +290,34 @@ mod app {
     }
 
     #[gpui::test]
+    fn a_split_web_tab_still_shares_one_buffer_after_restore(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        let view = pane(&app, &mut vcx);
+        click(&view, &mut vcx, "https://a.example/");
+        app.update_in(&mut vcx, |app, window, cx| {
+            assert!(app.editor_split(window, cx));
+        });
+        settle(&mut vcx);
+        app.update_in(&mut vcx, |app, window, cx| {
+            let tab = app.tabs[0].tree_id.get();
+            app.tabs[0].code = None;
+            app.editor_sync(window, cx);
+            app.editor.restored.remove(&tab);
+            app.editor_restore_active(window, cx);
+        });
+        wait(&mut vcx, |vcx| {
+            app.read_with(vcx, |app, _| {
+                app.tab_code()
+                    .is_some_and(|code| code.other_active_id().is_some())
+            })
+        });
+        app.read_with(&vcx, |app, _| {
+            let code = app.tab_code().unwrap();
+            assert_eq!(code.active_id(), code.other_active_id());
+        });
+    }
+
+    #[gpui::test]
     fn web_tabs_are_recorded_and_put_back_but_not_forwarded_or_popup_ones(cx: &mut TestAppContext) {
         let (_dir, files) = folder(&["a.html"]);
         let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
@@ -297,7 +325,11 @@ mod app {
         click(&view, &mut vcx, "https://me:secret@a.example/");
         open(&app, &mut vcx, &files[0]);
         app.update_in(&mut vcx, |app, window, cx| {
-            app.open_web_link("http://127.0.0.1:5000/", true, window, cx);
+            let url = "http://127.0.0.1:5000/";
+            app.open_web_link(url, false, window, cx);
+            app.open_web_link(url, true, window, cx);
+            let id = app.active_buffer().unwrap().id();
+            app.editor_web_update(id, cx, |tab| tab.url = "https://localhost:5000/".into());
             let mut popup = WebTab::new("https://login.example/".into());
             popup.by_page = true;
             let popup = app.editor_new_web_buffer(popup, window, cx);
@@ -313,6 +345,7 @@ mod app {
             state.web,
             [editor_session::WebRecord {
                 url: "https://a.example/".into(),
+                shared: None,
                 at: 0,
                 right: false,
                 front: true,
@@ -345,7 +378,9 @@ mod app {
             trailer<</Root 1 0 R>>\n%%EOF\n";
         std::fs::write(&files[1], pdf).unwrap();
         image::RgbImage::new(4, 4).save(&files[2]).unwrap();
-        std::fs::write(&files[3], b"ID3\x04\0\0\0\0\0\0\xff\xfb\x90\0").unwrap();
+        let mut frame = [0u8; 417];
+        frame[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0]);
+        std::fs::write(&files[3], frame.repeat(8)).unwrap();
         let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
         let view = pane(&app, &mut vcx);
         for file in &files {
@@ -357,7 +392,6 @@ mod app {
                     is_dir: false,
                 })
             });
-            eprintln!("opening {}", file.display());
             let id = front(&app, &mut vcx, file);
             assert!(!previewing(&app, &mut vcx, id), "html as source");
             let media = app.read_with(&vcx, |app, _| app.buffer(id).unwrap().media.is_some());

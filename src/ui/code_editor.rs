@@ -3354,11 +3354,21 @@ impl Tty7App {
                     .as_ref()
                     .map(|s| (group(&s.files, s.active), s.focused));
                 let mut restored: Vec<BufferId> = opened.iter().map(|(_, id)| *id).collect();
-                for record in &state.web {
+                let mut left_web = std::collections::HashMap::new();
+                for (index, record) in state.web.iter().enumerate() {
                     let Some(url) = web::address::accept(&record.url) else {
                         continue;
                     };
-                    let id = app.editor_new_web_buffer(web::WebTab::new(url), window, cx);
+                    let shared = record
+                        .shared
+                        .filter(|_| record.right)
+                        .and_then(|key| left_web.remove(&(key, record.url.as_str())));
+                    let id = shared.unwrap_or_else(|| {
+                        app.editor_new_web_buffer(web::WebTab::new(url), window, cx)
+                    });
+                    if !record.right {
+                        left_web.insert((index, record.url.as_str()), id);
+                    }
                     let (ids, active) = match record.right {
                         false => (&mut left, &mut left_active),
                         true => {
@@ -3416,6 +3426,7 @@ impl Tty7App {
             // Only files on the window's own machine: an SFTP buffer's host
             // is a connection that will not exist next launch.
             let mut web = Vec::new();
+            let mut left_web = std::collections::HashMap::new();
             let mut group = |ids: &[BufferId], front: usize, right: bool| {
                 let mut files = Vec::new();
                 let mut active = 0;
@@ -3425,7 +3436,14 @@ impl Tty7App {
                     let Some(f) = self.buffer(*id) else { continue };
                     if let Some(tab) = &f.web {
                         if let Some(url) = tab.recorded() {
+                            let shared = if right {
+                                left_web.get(id).copied()
+                            } else {
+                                left_web.insert(*id, web.len());
+                                None
+                            };
                             web.push(editor_session::WebRecord {
+                                shared,
                                 url,
                                 at,
                                 right,

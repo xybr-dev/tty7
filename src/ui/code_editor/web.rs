@@ -3,7 +3,7 @@
 //!
 //! GPUI's DirectComposition surface is topmost: it covers child windows. So a
 //! page is seen only where GPUI paints **nothing**, and whatever GPUI does
-//! paint over that gap — a menu, the palette, a dialog — appears above the
+//! paint over that gap â€” a menu, the palette, a dialog â€” appears above the
 //! page. Two things follow. Every background behind a page has to be painted
 //! around it ([`bg_around_pages`]); elements all prepaint before any paints, so a
 //! background's paint can read the gap the page recorded in its prepaint. And
@@ -71,9 +71,8 @@ pub(crate) struct WebTab {
     title: String,
     /// Whether `url` came from the page; nothing else is shown as its address.
     committed: bool,
-    /// The origin of a forwarded loopback port, which means nothing after the
-    /// forward is gone.
-    forwarded: Option<String>,
+    /// A forward can expire even if the page redirects before shutdown.
+    forwarded: bool,
     /// Opened by another page, and so may close itself.
     by_page: bool,
     opener: Option<BufferId>,
@@ -90,6 +89,14 @@ impl WebTab {
         }
     }
 
+    fn reset_view(&mut self) {
+        self.committed = false;
+        self.loading = false;
+        self.back = false;
+        self.forward = false;
+        self.title.clear();
+    }
+
     pub(super) fn label(&self) -> SharedString {
         if !self.title.is_empty() {
             return self.title.clone().into();
@@ -100,11 +107,7 @@ impl WebTab {
 
     /// The address to reopen after a restart, if it is worth keeping.
     pub(super) fn recorded(&self) -> Option<String> {
-        let gone = self
-            .forwarded
-            .as_ref()
-            .is_some_and(|origin| *origin == address::origin(&self.url));
-        (!self.by_page && !gone && address::accept(&self.url).is_some())
+        (!self.by_page && !self.forwarded && address::accept(&self.url).is_some())
             .then(|| address::without_userinfo(&self.url))
     }
 }
@@ -352,7 +355,7 @@ impl Tty7App {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = f.id();
-        // Tracked, so the buffer's keys — close, save — have somewhere to
+        // Tracked, so the buffer's keys â€” close, save â€” have somewhere to
         // land while the text is not drawn.
         let pane = div()
             .id(("editor-page", slot))
@@ -552,6 +555,7 @@ impl Tty7App {
             self.editor.web.release_keyboard(id);
             if nth > 0 {
                 self.editor.web.remove(id);
+                self.editor_web_update(id, cx, WebTab::reset_view);
             } else if let Some(view) = self.editor.web.live(id) {
                 view.show(false);
             }
@@ -602,6 +606,7 @@ impl Tty7App {
                 if self.editor.web.keyboard == Some(id) {
                     self.editor.web.keyboard = None;
                 }
+                self.editor_web_update(id, cx, WebTab::reset_view);
                 // Its gap must close, or the desktop would show through.
                 if let Some(page) = self.editor.web.page(id) {
                     page.state = State::Failed(t(L10nKey::EditorPageClosed).into());
@@ -708,6 +713,9 @@ impl Tty7App {
         });
         let id = match open {
             Some(id) => {
+                if forwarded {
+                    self.editor_web_update(id, cx, |tab| tab.forwarded = true);
+                }
                 // Where it is, if that is the other group of a split.
                 if let Some(code) = self.tab_code_mut()
                     && !code.files.contains(&id)
@@ -717,8 +725,8 @@ impl Tty7App {
                 id
             }
             None => {
-                let mut web = WebTab::new(url.clone());
-                web.forwarded = forwarded.then(|| address::origin(&url));
+                let mut web = WebTab::new(url);
+                web.forwarded = forwarded;
                 self.editor_new_web_buffer(web, window, cx)
             }
         };
@@ -757,8 +765,6 @@ impl Tty7App {
             return;
         };
         if !tab.by_page {
-            // The webview has destroyed its window all the same.
-            self.editor_web_event(Event::Gone(id), window, cx);
             return;
         }
         let opener = tab.opener;

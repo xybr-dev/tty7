@@ -7068,6 +7068,9 @@ impl TerminalView {
     }
 
     pub(crate) fn open_url(&self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !crate::ui::code_editor::web::address::valid_link(url) {
+            return;
+        }
         match self.forwarded_loopback_url(url, cx) {
             LoopbackOpen::Forwarded(url) => self.send_url(&url, true, cx),
             LoopbackOpen::NotLoopback => self.send_url(url, false, cx),
@@ -7096,6 +7099,9 @@ impl TerminalView {
     /// does, and still through a forward.
     fn open_menu_link_in_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(LinkTarget::Url(url)) = self.menu_link.clone() else {
+            return;
+        };
+        let Some(url) = crate::ui::code_editor::web::address::accept(&url) else {
             return;
         };
         match self.forwarded_loopback_url(&url, cx) {

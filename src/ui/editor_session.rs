@@ -46,6 +46,9 @@ pub(crate) struct TabEditor {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct WebRecord {
     pub(crate) url: String,
+    /// Index of the same buffer in the left group's web records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) shared: Option<usize>,
     /// Its place in its group's strip.
     #[serde(default)]
     pub(crate) at: usize,
@@ -229,6 +232,7 @@ mod tests {
                     }),
                     web: vec![WebRecord {
                         url: "https://a.example/".into(),
+                        shared: None,
                         at: 1,
                         right: true,
                         front: true,

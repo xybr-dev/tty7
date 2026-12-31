@@ -18,9 +18,13 @@ pub(crate) enum Navigation {
     Refuse,
 }
 
+pub(crate) fn valid_link(url: &str) -> bool {
+    url.len() <= MAX_URL && !url.chars().any(char::is_control)
+}
+
 /// `url` in its normal spelling, when a web tab may be asked to open it.
 pub(crate) fn accept(url: &str) -> Option<String> {
-    if url.len() > MAX_URL || url.chars().any(char::is_control) {
+    if !valid_link(url) {
         return None;
     }
     let parsed = Url::parse(url).ok()?;
@@ -152,13 +156,6 @@ pub(crate) fn clean_title(title: &str) -> String {
         })
         .collect();
     kept.trim().chars().take(MAX_TITLE).collect()
-}
-
-/// The scheme, host and port of `url`, for telling one server from another.
-pub(crate) fn origin(url: &str) -> String {
-    Url::parse(url)
-        .map(|u| u.origin().ascii_serialization())
-        .unwrap_or_default()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

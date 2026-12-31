@@ -12,9 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Pictures open in the built-in editor** — PNG, JPEG, GIF, WebP, BMP, ICO
   and TIFF files show in an editor tab instead of being handed to the desktop,
   including files on a remote machine or over SFTP. The picture fits the panel,
-  zooms with Ctrl+scroll or the status bar, pans by dragging, plays animations,
-  follows EXIF orientation and reloads when the file changes. It is never
-  written to.
+  zooms with Ctrl+scroll or the status bar, pans by dragging, plays animations
+  and follows EXIF orientation. It reloads when a watched file changes (SFTP
+  files are not watched) and is never written to.
 
 - **Shortcuts for the next and previous workspace** — ⌃⌘→ and ⌃⌘← on macOS,
   Ctrl+Shift+PgDn and Ctrl+Shift+PgUp on Windows and Linux. They work like

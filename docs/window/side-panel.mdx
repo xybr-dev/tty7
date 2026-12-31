@@ -186,7 +186,7 @@ scrolling moves around a picture larger than the panel. Animated GIFs and WebPs
 play, and photos are turned the way their EXIF data says.
 
 A picture is only ever shown: tty7 never writes to it. One that changes on disk
-is reloaded. Pictures over 32 MB or 50 megapixels are not shown, and past 4 MB
+is reloaded, except over SFTP, where changes are not watched. Pictures over 32 MB or 50 megapixels are not shown, and past 4 MB
 a picture needs its usual extension to be read at all.
 
 ### Where it opens

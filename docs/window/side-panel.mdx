@@ -235,6 +235,19 @@ A file that changes on disk is reloaded, but not while it is playing: the old
 audio plays on and the file is read again when it stops. Files over 128 MB are
 not opened, and past 4 MB a file needs its usual extension to be read at all.
 
+### Video
+
+On Windows, open a local `.mp4`, `.m4v`, `.mov` or `.webm` from the file tree or
+a terminal file link. The clip opens paused. Use the player's controls to
+play, seek or mute. Switching away pauses playback. Like HTML pages, only one
+hidden player or page stays loaded. A player that reloads starts at the beginning.
+
+The player uses WebView2 in private mode and reads the clip in chunks. It
+has no access to neighbouring files. Playback depends on the codecs supported
+by your runtime, especially for MOV files. Use an external player for formats
+it cannot decode. Other platforms and files on remote hosts keep their existing
+file-opening behaviour.
+
 ### HTML pages
 
 On Windows, an HTML file (`.html`, `.htm`, `.xhtml`) on this machine can be

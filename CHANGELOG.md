@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- On Windows, local MP4, M4V, MOV and WebM clips open paused in editor tabs with playback and seeking controls.
+
 - **Web links open in a tty7 tab** — on Windows, Ctrl+click on an `http` or
   `https` link in the terminal, or opening a port from the Info panel, shows it
   in an editor tab with back, forward, reload, the address and Open in Browser.

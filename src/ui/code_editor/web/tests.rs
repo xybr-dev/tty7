@@ -405,6 +405,33 @@ mod app {
     }
 
     #[gpui::test]
+    fn a_video_is_a_file_but_never_an_editable_buffer(cx: &mut TestAppContext) {
+        let (_dir, files) = folder(&["clip.MP4", "notes.mp4", "movie.webm"]);
+        std::fs::write(&files[0], b"\0\0\0\x18ftypisom").unwrap();
+        std::fs::write(&files[2], [0x1a, 0x45, 0xdf, 0xa3]).unwrap();
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        for i in [0, 2] {
+            let id = open(&app, &mut vcx, &files[i]);
+            app.update_in(&mut vcx, |app, window, cx| {
+                app.editor_save_active(window, cx);
+                app.editor_save_as_active(window, cx);
+                app.editor_save_file(id, false, true, window, cx);
+            });
+            app.read_with(&vcx, |app, _| {
+                let f = app.buffer(id).unwrap();
+                assert!(f.is_file() && f.is_page() && !f.offers_page());
+                assert!(!f.dirty && !f.saving);
+                assert!(SaveBytes::of(f, "text", &Default::default()).is_none());
+                assert!(app.editor.bar.is_none());
+                assert!(app.editor_local_file(id).is_none());
+                assert!(!app.editor_can_dispatch());
+            });
+        }
+        let id = open(&app, &mut vcx, &files[1]);
+        app.read_with(&vcx, |app, _| assert!(app.buffer(id).unwrap().has_text()));
+    }
+
+    #[gpui::test]
     fn an_html_file_opens_as_source_and_leaves_the_markdown_setting_alone(cx: &mut TestAppContext) {
         let (_dir, files) = folder(&["a.html"]);
         let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);

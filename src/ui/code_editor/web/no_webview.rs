@@ -24,6 +24,10 @@ pub(super) fn parent(_: &Window) -> Result<Parent, String> {
     Err("pages are not available here".into())
 }
 
+pub(super) fn video_site(_: &dyn Host, _: &Path, _: &'static str) -> Result<Site, String> {
+    Err("pages are not available here".into())
+}
+
 pub(super) fn locate(_: &dyn Host, _: &Path) -> Result<Site, String> {
     Err("pages are not available here".into())
 }

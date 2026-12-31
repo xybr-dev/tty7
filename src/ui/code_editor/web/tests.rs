@@ -49,7 +49,6 @@ fn a_background_covers_everything_but_the_gaps() {
 #[cfg(windows)]
 mod app {
     use std::path::PathBuf;
-    use std::time::{Duration, Instant};
 
     use gpui::{Entity, TestAppContext, VisualTestContext};
     use gpui_component::WindowExt as _;
@@ -59,6 +58,7 @@ mod app {
     use super::super::*;
     use crate::core::config::Config;
     use crate::ui::app::test_window::harness_with_tabs;
+    use crate::ui::code_editor::tests::{settle, wait};
 
     /// Before the harness: it marks its thread as the UI's, which may not
     /// touch files.
@@ -70,23 +70,6 @@ mod app {
             std::fs::write(file, "<p>page</p>\n").unwrap();
         }
         (dir, files)
-    }
-
-    fn draw(vcx: &mut VisualTestContext) {
-        vcx.run_until_parked();
-        vcx.update(|window, cx| {
-            let _ = window.draw(cx);
-        });
-        vcx.run_until_parked();
-    }
-
-    fn wait(vcx: &mut VisualTestContext, mut done: impl FnMut(&mut VisualTestContext) -> bool) {
-        let start = Instant::now();
-        while !done(vcx) {
-            assert!(start.elapsed() < Duration::from_secs(10), "timed out");
-            std::thread::sleep(Duration::from_millis(5));
-            draw(vcx);
-        }
     }
 
     fn open(app: &Entity<Tty7App>, vcx: &mut VisualTestContext, path: &Path) -> BufferId {
@@ -107,7 +90,7 @@ mod app {
 
     fn toggle(app: &Entity<Tty7App>, vcx: &mut VisualTestContext) {
         app.update(vcx, |app, cx| app.toggle_document_preview(cx));
-        draw(vcx);
+        settle(vcx);
     }
 
     fn previewing(app: &Entity<Tty7App>, vcx: &mut VisualTestContext, id: BufferId) -> bool {
@@ -202,12 +185,12 @@ mod app {
         app.update_in(&mut vcx, |app, window, cx| {
             app.editor_close_buffer(ids[2], window, cx)
         });
-        draw(&mut vcx);
+        settle(&mut vcx);
         assert_eq!(pages(&app, &mut vcx), [ids[1]]);
         app.update_in(&mut vcx, |app, window, cx| {
             app.editor_close_buffer(ids[1], window, cx)
         });
-        draw(&mut vcx);
+        settle(&mut vcx);
         // What is left in front was dropped while hidden, and comes again.
         assert_eq!(pages(&app, &mut vcx), [ids[0]]);
         assert_eq!(
@@ -256,22 +239,44 @@ mod app {
     }
 
     #[gpui::test]
+    fn the_file_list_blocks_the_page_only_while_it_is_drawn(cx: &mut TestAppContext) {
+        let names: Vec<String> = (0..12).map(|n| format!("{n}.html")).collect();
+        let (_dir, files) = folder(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        let ids: Vec<BufferId> = files.iter().map(|f| open(&app, &mut vcx, f)).collect();
+        app.update_in(&mut vcx, Tty7App::editor_toggle_strip_picker);
+        let blocked = |vcx: &mut VisualTestContext| {
+            settle(vcx);
+            app.update_in(vcx, |app, window, cx| app.page_input_blocked(window, cx))
+        };
+        assert!(blocked(&mut vcx), "the list is over the page");
+        // With one file left there is no list to draw, though it is open.
+        for id in &ids[1..] {
+            app.update_in(&mut vcx, |app, window, cx| {
+                app.editor_close_buffer(*id, window, cx)
+            });
+        }
+        app.update(&mut vcx, |_, cx| cx.notify());
+        assert!(!blocked(&mut vcx), "nothing is over the page");
+        assert!(app.read_with(&vcx, |app, _| app.editor.strip_picker.is_some()));
+    }
+
+    #[gpui::test]
     fn everything_that_can_be_over_a_page_blocks_it(cx: &mut TestAppContext) {
         let (_dir, files) = folder(&["a.html"]);
         let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
         vcx.update(|_, cx| crate::ui::prompt::install(cx));
         open(&app, &mut vcx, &files[0]);
         let blocked = |vcx: &mut VisualTestContext| {
-            draw(vcx);
+            settle(vcx);
             app.update_in(vcx, |app, window, cx| app.page_input_blocked(window, cx))
         };
         assert!(!blocked(&mut vcx), "nothing open");
 
         type Toggle = fn(&mut Tty7App, &mut Window, &mut Context<Tty7App>);
-        let overlays: [(&str, Toggle); 4] = [
+        let overlays: [(&str, Toggle); 3] = [
             ("the palette", Tty7App::toggle_search),
             ("the switcher", Tty7App::toggle_switcher),
-            ("the file list", Tty7App::editor_toggle_strip_picker),
             ("a column drag", |app, _, _| {
                 app.document_dragging.set(!app.document_dragging.get())
             }),

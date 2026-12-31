@@ -5,7 +5,7 @@
 //! page is seen only where GPUI paints **nothing**, and whatever GPUI does
 //! paint over that gap — a menu, the palette, a dialog — appears above the
 //! page. Two things follow. Every background behind a page has to be painted
-//! around it ([`around_pages`]); elements all prepaint before any paints, so a
+//! around it ([`bg_around_pages`]); elements all prepaint before any paints, so a
 //! background's paint can read the gap the page recorded in its prepaint. And
 //! the child window still takes the mouse under anything drawn over it, so it
 //! is disabled while something is (`Tty7App::page_input_blocked`).
@@ -36,7 +36,7 @@ use crate::ui::i18n::{L10nKey, t, t_fmt};
 /// Where the pages on screen are, as of this frame's prepaint.
 pub(crate) type Gaps = Rc<RefCell<Vec<Bounds<Pixels>>>>;
 
-pub(super) fn is_html(path: &Path) -> bool {
+fn is_html(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
         ["html", "htm", "xhtml"]
             .iter()
@@ -133,13 +133,18 @@ impl WebPages {
             })
     }
 
-    pub(super) fn remove(&mut self, id: BufferId) {
+    /// Takes the keyboard back from the page, if it has it.
+    fn release_keyboard(&mut self, id: BufferId) {
         if self.keyboard == Some(id) {
             self.keyboard = None;
             if let Some(view) = self.live(id) {
                 view.focus_parent();
             }
         }
+    }
+
+    pub(super) fn remove(&mut self, id: BufferId) {
+        self.release_keyboard(id);
         self.pages.retain(|p| p.id != id);
     }
 
@@ -183,11 +188,19 @@ fn around(area: Bounds<Pixels>, holes: &[Bounds<Pixels>]) -> Vec<Bounds<Pixels>>
     rest
 }
 
-/// A background that leaves the pages uncovered. Each piece is the whole fill
-/// clipped, not a fill of its own, so a gradient runs on unbroken.
-pub(crate) fn around_pages(background: impl Into<Background>, gaps: Gaps) -> impl IntoElement {
+/// Gives `el` a background that leaves the pages uncovered, when `gaps` says
+/// any are on screen. Each piece is the whole fill clipped, not a fill of its
+/// own, so a gradient runs on unbroken.
+pub(crate) fn bg_around_pages<E: Styled + ParentElement>(
+    el: E,
+    background: impl Into<Background>,
+    gaps: Option<Gaps>,
+) -> E {
     let background = background.into();
-    canvas(
+    let Some(gaps) = gaps else {
+        return el.bg(background);
+    };
+    let around = canvas(
         |_, _, _| {},
         move |bounds, _, window: &mut Window, _: &mut App| {
             for piece in around(bounds, &gaps.borrow()) {
@@ -196,9 +209,8 @@ pub(crate) fn around_pages(background: impl Into<Background>, gaps: Gaps) -> imp
                 });
             }
         },
-    )
-    .absolute()
-    .inset_0()
+    );
+    el.child(around.absolute().inset_0())
 }
 
 impl OpenFile {
@@ -215,6 +227,7 @@ impl Tty7App {
         web.shown.borrow_mut().clear();
         web.gaps.borrow_mut().clear();
         web.covered.set(covered);
+        self.strip_picker_begin_frame();
     }
 
     /// The gaps to paint around, when a page is on screen in what has been
@@ -374,6 +387,13 @@ impl Tty7App {
                         cx.background_spawn(async move { platform::locate(&*host, &path) })
                             .await?
                     };
+                    // Before the costly part: it may be unwanted by now.
+                    let wanted = app.update(cx, |app, _| {
+                        app.editor.web.page(id).is_some_and(|p| p.serial == seen)
+                    });
+                    if !wanted.unwrap_or(false) {
+                        return Err("no longer wanted".into());
+                    }
                     platform::open(parent, id, host, site, events).await
                 }
                 .await;
@@ -407,12 +427,7 @@ impl Tty7App {
             .collect();
         hidden.sort_by_key(|&(seen, _)| std::cmp::Reverse(seen));
         for (nth, &(_, id)) in hidden.iter().enumerate() {
-            if self.editor.web.keyboard == Some(id) {
-                self.editor.web.keyboard = None;
-                if let Some(view) = self.editor.web.live(id) {
-                    view.focus_parent();
-                }
-            }
+            self.editor.web.release_keyboard(id);
             if nth > 0 {
                 self.editor.web.remove(id);
             } else if let Some(view) = self.editor.web.live(id) {
@@ -434,10 +449,7 @@ impl Tty7App {
                     .buffer(id)
                     .is_some_and(|f| f.focus_handle(cx).is_focused(window)))
         {
-            self.editor.web.keyboard = None;
-            if let Some(view) = self.editor.web.live(id) {
-                view.focus_parent();
-            }
+            self.editor.web.release_keyboard(id);
         }
     }
 
@@ -493,8 +505,9 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.editor.pending_page = Some(path.to_path_buf());
-        self.open_file_in_editor(path, window, cx);
+        if let Some(host) = self.active_host(cx) {
+            self.editor_open_as(host, path, true, window, cx);
+        }
     }
 }
 

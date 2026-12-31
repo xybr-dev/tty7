@@ -258,3 +258,14 @@ fn the_page_keeps_typing_and_editing_keys_and_the_app_gets_the_rest() {
     assert!(page_keeps(key('Q'), alt_graph), "AltGr types");
     assert!(page_keeps(0x12, alt), "Alt on its own");
 }
+
+#[test]
+fn a_page_is_still_its_file_at_any_place_in_it_but_not_after_a_link() {
+    let file = "http://tty7page.r1.localhost/a.html";
+    for place in ["", "#top", "?q=1", "?q=1#top"] {
+        assert!(same_file(&format!("{file}{place}"), file), "{place}");
+    }
+    for other in ["http://tty7page.r1.localhost/b.html", "about:blank", ""] {
+        assert!(!same_file(other, file), "{other}");
+    }
+}

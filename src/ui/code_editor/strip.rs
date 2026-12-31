@@ -12,6 +12,8 @@
 //! editor leads with a pill naming the terminal it covers, which docks it back
 //! beside that terminal.
 
+use std::cell::Cell;
+
 use gpui::prelude::*;
 use gpui::{
     Anchor, AnyElement, Context, Entity, FontWeight, SharedString, Subscription, Window, anchored,
@@ -94,6 +96,9 @@ pub(crate) struct StripPicker {
     /// button's to answer — it closes the list on click — so the list does
     /// not also close itself on the press and have the click reopen it.
     over_button: bool,
+    /// Whether this frame drew it. It stays open, unseen, behind a tab whose
+    /// strip has no `+N`.
+    drawn: Cell<bool>,
     _sub: Subscription,
 }
 
@@ -180,9 +185,17 @@ impl Tty7App {
         (rows, hidden)
     }
 
-    /// The one popover of the editor's own that reaches over the text.
-    pub(crate) fn editor_popover_open(&self) -> bool {
-        self.editor.strip_picker.is_some()
+    /// Whether the one popover of the editor's own that reaches over the text
+    /// is on screen.
+    pub(crate) fn editor_popover_drawn(&self) -> bool {
+        let picker = self.editor.strip_picker.as_ref();
+        picker.is_some_and(|p| p.drawn.get())
+    }
+
+    pub(super) fn strip_picker_begin_frame(&self) {
+        if let Some(picker) = &self.editor.strip_picker {
+            picker.drawn.set(false);
+        }
     }
 
     pub(super) fn editor_toggle_strip_picker(
@@ -212,6 +225,7 @@ impl Tty7App {
             input,
             hi: 0,
             over_button: true,
+            drawn: Cell::new(false),
             _sub,
         });
         cx.notify();
@@ -339,6 +353,7 @@ impl Tty7App {
 
     fn render_strip_picker(&self, cap: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
         let picker = self.editor.strip_picker.as_ref()?;
+        picker.drawn.set(true);
         let (rows, hidden) = self.editor_strip_matches(cap, cx);
         let querying = !picker.input.read(cx).value().trim().is_empty();
         let hi = picker.hi.min(rows.len().saturating_sub(1));

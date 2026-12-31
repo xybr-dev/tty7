@@ -234,6 +234,11 @@ pub(super) fn navigation(url: &str, origin: &str, clicked: bool) -> Navigation {
     }
 }
 
+/// Whether `url` is the file at `address`, at any place or query in it.
+pub(super) fn same_file(url: &str, address: &str) -> bool {
+    url.split(['#', '?']).next() == Some(address)
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct Held {
     pub(super) control: bool,
@@ -242,12 +247,18 @@ pub(super) struct Held {
     pub(super) alt_graph: bool,
 }
 
+/// Shift, Control and Alt, as key messages name them.
+pub(super) fn modifier(key: u32) -> bool {
+    matches!(key, 0x10..=0x12)
+}
+
 /// Whether a key pressed in the page is the page's: typing and the editing
 /// chords. Everything else is the app's.
 pub(super) fn page_keeps(key: u32, held: Held) -> bool {
     match key {
-        // Shift, Control, Alt and the Windows keys on their own.
-        0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5 => true,
+        // Modifiers and the Windows keys on their own.
+        _ if modifier(key) => true,
+        0x5B | 0x5C | 0xA0..=0xA5 => true,
         // F1 to F24.
         0x70..=0x87 => false,
         // AltGr arrives as Control and Alt, and types characters.

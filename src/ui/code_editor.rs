@@ -354,8 +354,6 @@ pub(crate) struct EditorPanelState {
     /// the call site because opening is asynchronous: the click is long over
     /// by the time there is a buffer to put a cursor in.
     pending_cursor: Option<(PathBuf, u32, u32)>,
-    /// The file the open about to start should show as its page (see `web`).
-    pending_page: Option<PathBuf>,
     web: web::WebPages,
     bar: Option<EditorBar>,
     waiters: Vec<SaveWaiter>,
@@ -416,7 +414,6 @@ impl EditorPanelState {
             buffers: Vec::new(),
             next_untitled: 1,
             pending_cursor: None,
-            pending_page: None,
             web: web::WebPages::new(window, cx),
             bar: None,
             waiters: Vec::new(),
@@ -1275,12 +1272,22 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.editor_open_as(host, path, false, window, cx);
+    }
+
+    /// `as_page` shows an HTML file as its page once it is open (see `web`).
+    fn editor_open_as(
+        &mut self,
+        host: SharedHost,
+        path: &Path,
+        as_page: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(tab) = self.tabs.get(self.active).map(|t| t.tree_id.get()) else {
             return;
         };
         self.raise_code_overlay();
-        // Asked of this open only: one that fails leaves nothing behind.
-        let as_page = self.editor.pending_page.take().is_some_and(|p| p == path);
         if let Some(id) = self.buffer_at(host.id(), path) {
             self.editor_show_in_tab(tab, id, true, window, cx);
             self.apply_pending_cursor(id, path, window, cx);
@@ -1556,7 +1563,7 @@ impl Tty7App {
             return;
         };
         // An HTML file's preview is its page, not rendered Markdown.
-        if !f.preview || web::is_html(&f.path) {
+        if !f.preview || f.offers_page() {
             return;
         }
         let text = f.input.read(cx).text().to_string();
@@ -3513,15 +3520,14 @@ impl Tty7App {
                 // theme background image is repainted on top of it, since the
                 // root's copy now sits below this fill.
                 .map(|shell| {
+                    let picture = page
+                        .is_none()
+                        .then(|| crate::ui::app::overlay_surface_layers(cx));
                     let background = crate::ui::theme::overlay_background(cx);
-                    match page {
-                        // A picture cannot be cut around the page, so the
-                        // theme's is left out while one is on screen.
-                        Some(gaps) => shell.child(web::around_pages(background, gaps)),
-                        None => shell
-                            .bg(background)
-                            .children(crate::ui::app::overlay_surface_layers(cx)),
-                    }
+                    // A picture cannot be cut around the page, so the theme's
+                    // is left out while one is on screen.
+                    web::bg_around_pages(shell, background, page)
+                        .children(picture.into_iter().flatten())
                 }),
             DocumentChrome::Dock | DocumentChrome::DockHoisted => shell.size_full().min_w_0(),
         };

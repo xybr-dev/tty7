@@ -575,11 +575,7 @@ impl Tty7App {
                 .h_full()
                 .map(|column| {
                     let background = crate::ui::theme::workspace_surface_color(cx);
-                    match page {
-                        Some(gaps) => column
-                            .child(crate::ui::code_editor::web::around_pages(background, gaps)),
-                        None => column.bg(background),
-                    }
+                    crate::ui::code_editor::web::bg_around_pages(column, background, page)
                 })
                 .border_l(px(DOCUMENT_RULE))
                 .border_color(cx.theme().sidebar_border)

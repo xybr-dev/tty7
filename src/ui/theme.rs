@@ -625,15 +625,11 @@ struct AppliedAppearance {
 
 impl gpui::Global for AppliedAppearance {}
 
-/// Records `appearance` for `window` and answers what to hand it, if that
-/// differs from what it was last given. Entries for closed windows are dropped
-/// first: window ids come from a slotmap and are reused, so a stale entry
-/// could otherwise suppress the very first call for a brand-new window.
-fn take_appearance_change(
-    window: &Window,
-    appearance: WindowBackgroundAppearance,
-    cx: &mut App,
-) -> Option<WindowBackgroundAppearance> {
+/// Gives `window` its `appearance`, unless that is what it was last given.
+/// Entries for closed windows are dropped first: window ids come from a slotmap
+/// and are reused, so a stale entry could otherwise suppress the very first
+/// call for a brand-new window.
+fn give_appearance(window: &Window, appearance: WindowBackgroundAppearance, cx: &mut App) {
     let id = window.window_handle().window_id();
     let live: std::collections::HashSet<gpui::WindowId> =
         cx.windows().iter().map(|w| w.window_id()).collect();
@@ -648,7 +644,9 @@ fn take_appearance_change(
         }
         other => other,
     };
-    (applied.given.insert(id, appearance) != Some(appearance)).then_some(appearance)
+    if applied.given.insert(id, appearance) != Some(appearance) {
+        window.set_background_appearance(appearance);
+    }
 }
 
 /// Keeps a window see-through while an HTML page is shown in it.
@@ -659,12 +657,8 @@ pub(crate) fn set_page_on_screen(window: &mut Window, on: bool, cx: &mut App) {
         true => pages.insert(id),
         false => pages.remove(&id),
     };
-    if !changed {
-        return;
-    }
-    let appearance = background_appearance(cx);
-    if let Some(appearance) = take_appearance_change(window, appearance, cx) {
-        window.set_background_appearance(appearance);
+    if changed {
+        give_appearance(window, background_appearance(cx), cx);
     }
 }
 
@@ -721,18 +715,14 @@ pub(crate) fn apply_theme(mut window: Option<&mut Window>, cx: &mut App) {
 
     if let Some(window) = window.as_deref_mut() {
         let appearance = window_appearance(backdrop, blur, fill_opacity);
-        if let Some(appearance) = take_appearance_change(window, appearance, cx) {
-            window.set_background_appearance(appearance);
-        }
+        give_appearance(window, appearance, cx);
         // Opacity, blur and backdrop are app-wide settings, but they are
         // changed from whichever window the settings page is in — its own,
         // now. Hand the same appearance to every other window too. The one
         // being updated refuses a nested update, and was handled above.
         for other in cx.windows() {
             let _ = other.update(cx, |_, window, cx| {
-                if let Some(appearance) = take_appearance_change(window, appearance, cx) {
-                    window.set_background_appearance(appearance);
-                }
+                give_appearance(window, appearance, cx);
             });
         }
     }

@@ -9701,7 +9701,7 @@ impl Tty7App {
             || window.has_active_dialog(cx)
             || window.has_active_sheet(cx)
             || !window.notifications(cx).is_empty()
-            || self.editor_popover_open()
+            || self.editor_popover_drawn()
             // Drags, which would stall with the pointer over the page.
             || cx.has_active_drag()
             || self.reorder.borrow().is_some()
@@ -10162,12 +10162,7 @@ impl Render for Tty7App {
                 .size_full()
                 .flex()
                 .flex_col()
-                .map(|root| match page {
-                    Some(gaps) => {
-                        root.child(crate::ui::code_editor::web::around_pages(window_bg, gaps))
-                    }
-                    None => root.bg(window_bg),
-                })
+                .map(|root| crate::ui::code_editor::web::bg_around_pages(root, window_bg, page))
                 .text_color(cx.theme().foreground)
                 .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
                 // The other half of ⌘W on the home page: see `close_active`.

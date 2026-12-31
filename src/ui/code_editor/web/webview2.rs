@@ -17,13 +17,15 @@ use webview2_com::{
     AcceleratorKeyPressedEventHandler, DownloadStartingEventHandler, FocusChangedEventHandler,
     LaunchingExternalUriSchemeEventHandler, NavigationStartingEventHandler,
     NewWindowRequestedEventHandler, PermissionRequestedEventHandler, ProcessFailedEventHandler,
-    ScreenCaptureStartingEventHandler, WindowCloseRequestedEventHandler, take_pwstr,
+    ScreenCaptureStartingEventHandler, take_pwstr,
 };
 use windows061::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows061::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_RMENU, VK_SHIFT,
 };
-use windows061::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_KEYDOWN, WM_SYSKEYDOWN};
+use windows061::Win32::UI::WindowsAndMessaging::{
+    PostMessageW, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+};
 use windows061::core::{BOOL, HSTRING, Interface as _, PWSTR};
 use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::{WebViewBuilder, WebViewBuilderExtWindows as _, WebViewExtWindows as _};
@@ -64,6 +66,8 @@ pub(super) fn parent(window: &Window) -> Result<Parent, String> {
 
 pub(super) struct WebPage {
     view: wry::WebView,
+    /// The file's own address; the page may have followed a link since.
+    url: String,
     bounds: Cell<(i32, i32, i32, i32)>,
     visible: Cell<bool>,
     enabled: Cell<bool>,
@@ -100,15 +104,30 @@ pub(super) async fn open(
         .build_as_child_async(&parent)
         .await
         .map_err(|e| e.to_string())?;
+    // Asked for above, and quietly left out by a runtime too old to have it.
+    if !in_private(&view).unwrap_or(false) {
+        return Err("the installed WebView2 is too old".into());
+    }
     // Everything is locked down before the page is asked for.
     restrict(&view, parent, id, site.origin, events).map_err(|e| e.to_string())?;
     view.load_url(&url).map_err(|e| e.to_string())?;
     Ok(WebPage {
         view,
+        url,
         bounds: Default::default(),
         visible: Cell::new(false),
         enabled: Cell::new(true),
     })
+}
+
+fn in_private(view: &wry::WebView) -> windows061::core::Result<bool> {
+    let mut on = BOOL::default();
+    // SAFETY: COM calls on the thread that made the webview.
+    unsafe {
+        let profile = view.webview().cast::<ICoreWebView2_13>()?.Profile()?;
+        profile.IsInPrivateModeEnabled(&mut on)?;
+    }
+    Ok(on.as_bool())
 }
 
 fn pwstr(read: impl FnOnce(*mut PWSTR) -> windows061::core::Result<()>) -> String {
@@ -134,9 +153,6 @@ fn restrict(
     let core = view.webview();
     let controller = view.controller();
     let mut token = 0;
-    let send = move |events: &smol::channel::Sender<Event>, event| {
-        let _ = events.try_send(event);
-    };
     // SAFETY: COM calls on the thread that made the webview.
     unsafe {
         let settings = core.Settings()?;
@@ -204,7 +220,7 @@ fn restrict(
                     other => {
                         args.SetCancel(true)?;
                         if other == rules::Navigation::Browse {
-                            send(&tx, Event::Browse(url));
+                            let _ = tx.try_send(Event::Browse(url));
                         }
                     }
                 }
@@ -230,7 +246,9 @@ fn restrict(
                             core.Navigate(&HSTRING::from(url))?;
                         }
                     }
-                    rules::Navigation::Browse => send(&tx, Event::Browse(url)),
+                    rules::Navigation::Browse => {
+                        let _ = tx.try_send(Event::Browse(url));
+                    }
                     _ => {}
                 }
                 Ok(())
@@ -238,30 +256,15 @@ fn restrict(
             &mut token,
         )?;
 
-        let tx = events.clone();
-        controller.add_GotFocus(
-            &FocusChangedEventHandler::create(Box::new(move |_, _| {
-                send(&tx, Event::Focus(id));
+        let on_focus = |event: fn(BufferId) -> Event| {
+            let tx = events.clone();
+            FocusChangedEventHandler::create(Box::new(move |_, _| {
+                let _ = tx.try_send(event(id));
                 Ok(())
-            })),
-            &mut token,
-        )?;
-        let tx = events.clone();
-        controller.add_LostFocus(
-            &FocusChangedEventHandler::create(Box::new(move |_, _| {
-                send(&tx, Event::Blur(id));
-                Ok(())
-            })),
-            &mut token,
-        )?;
-        let tx = events.clone();
-        core.add_WindowCloseRequested(
-            &WindowCloseRequestedEventHandler::create(Box::new(move |_, _| {
-                send(&tx, Event::Gone(id));
-                Ok(())
-            })),
-            &mut token,
-        )?;
+            }))
+        };
+        controller.add_GotFocus(&on_focus(Event::Focus), &mut token)?;
+        controller.add_LostFocus(&on_focus(Event::Blur), &mut token)?;
         let tx = events.clone();
         core.add_ProcessFailed(
             &ProcessFailedEventHandler::create(Box::new(move |_, args| {
@@ -274,7 +277,7 @@ fn restrict(
                 if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
                     || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
                 {
-                    send(&tx, Event::Gone(id));
+                    let _ = tx.try_send(Event::Gone(id));
                 }
                 Ok(())
             })),
@@ -289,14 +292,30 @@ fn restrict(
                 };
                 let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
                 args.KeyEventKind(&mut kind)?;
-                let message = match kind {
-                    COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN => WM_KEYDOWN,
-                    COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN => WM_SYSKEYDOWN,
-                    _ => return Ok(()),
-                };
                 let (mut key, mut lparam) = (0, 0);
                 args.VirtualKey(&mut key)?;
                 args.KeyEventLParam(&mut lparam)?;
+                let post = |message| {
+                    PostMessageW(
+                        Some(HWND(app as _)),
+                        message,
+                        WPARAM(key as usize),
+                        LPARAM(lparam as isize),
+                    )
+                };
+                let message = match kind {
+                    COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN => WM_KEYDOWN,
+                    COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN => WM_SYSKEYDOWN,
+                    // A modifier may have gone down while the app had the
+                    // keyboard, so the app hears of its release as well.
+                    COREWEBVIEW2_KEY_EVENT_KIND_KEY_UP if rules::modifier(key) => {
+                        return post(WM_KEYUP);
+                    }
+                    COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_UP if rules::modifier(key) => {
+                        return post(WM_SYSKEYUP);
+                    }
+                    _ => return Ok(()),
+                };
                 let control = down(VK_CONTROL);
                 let held = rules::Held {
                     control,
@@ -306,12 +325,7 @@ fn restrict(
                 };
                 if !rules::page_keeps(key, held) {
                     args.SetHandled(true)?;
-                    PostMessageW(
-                        Some(HWND(app as _)),
-                        message,
-                        WPARAM(key as usize),
-                        LPARAM(lparam as isize),
-                    )?;
+                    post(message)?;
                 }
                 Ok(())
             })),
@@ -357,10 +371,17 @@ impl WebPage {
         let _ = self.view.focus_parent();
     }
 
+    /// Shows the file as it is now, from wherever its links have led.
     pub(super) fn reload(&self) {
+        let core = self.view.webview();
         // SAFETY: on the thread that made the webview.
         unsafe {
-            let _ = self.view.webview().Reload();
+            // Reloading keeps the scroll position; going there anew does not.
+            if rules::same_file(&pwstr(|out| core.Source(out)), &self.url) {
+                let _ = core.Reload();
+            } else {
+                let _ = self.view.load_url(&self.url);
+            }
         }
     }
 }

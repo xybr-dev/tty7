@@ -159,6 +159,17 @@ impl Host for LocalHost {
         })
     }
 
+    fn read_range(&self, path: &Path, start: u64, len: usize) -> io::Result<Vec<u8>> {
+        use std::io::{Read, Seek, SeekFrom};
+
+        guard_off_ui();
+        let mut file = fs::File::open(path)?;
+        file.seek(SeekFrom::Start(start))?;
+        let mut bytes = Vec::new();
+        file.take(len as u64).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
     fn read_file(&self, p: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
         guard_off_ui();
         let md = fs::metadata(p)?;

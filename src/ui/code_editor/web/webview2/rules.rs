@@ -29,8 +29,8 @@ pub(crate) struct Site {
 /// Finds what to serve for `file`, and where it then is.
 pub(crate) fn locate(host: &dyn Host, file: &Path) -> Result<Site, String> {
     let file = host.canonicalize(file).map_err(|e| e.to_string())?;
-    let home = std::env::var_os("USERPROFILE")
-        .and_then(|home| host.canonicalize(Path::new(&home)).ok());
+    let home =
+        std::env::var_os("USERPROFILE").and_then(|home| host.canonicalize(Path::new(&home)).ok());
     let root = choose_root(host, &file, home.as_deref())?;
     Ok(site(root, &file))
 }

@@ -576,9 +576,8 @@ impl Tty7App {
                 .map(|column| {
                     let background = crate::ui::theme::workspace_surface_color(cx);
                     match page {
-                        Some(gaps) => column.child(crate::ui::code_editor::web::around_pages(
-                            background, gaps,
-                        )),
+                        Some(gaps) => column
+                            .child(crate::ui::code_editor::web::around_pages(background, gaps)),
                         None => column.bg(background),
                     }
                 })

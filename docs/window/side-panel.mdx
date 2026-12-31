@@ -234,6 +234,33 @@ A file that changes on disk is reloaded, but not while it is playing: the old
 audio plays on and the file is read again when it stops. Files over 128 MB are
 not opened, and past 4 MB a file needs its usual extension to be read at all.
 
+### HTML pages
+
+On Windows, an HTML file (`.html`, `.htm`, `.xhtml`) on this machine can be
+shown as a page. Clicking it still opens its source; **Open as Page**, in the
+file tree's row menu or the editor's file menus, shows the page, and the status
+bar's **Preview** / **Edit** button switches between the two. An HTML file always
+opens as source the next time.
+
+The page shows the file on disk and reloads when that file is saved or changes,
+so edits appear after saving. A change to a stylesheet or script it uses shows at
+the next reload of the page. Typing and the usual editing keys (copy, cut, paste,
+undo, select all, the arrows) go to the page; other <kbd>Ctrl</kbd> and
+<kbd>Alt</kbd> shortcuts and the function keys still reach tty7.
+
+A page can read the files of its git repository, or of its own folder when it is
+not in one, except anything whose name starts with a dot, such as `.env` and
+`.git`. It can load things from the internet as in any browser, so it can also
+send them what it reads: show a page you did not write only if you would open it
+against that folder. Links you click to web addresses open in your browser.
+Downloads and permission requests (camera, location, clipboard and so on) are
+refused, and nothing is kept between launches.
+
+Pages need the WebView2 runtime, which Windows 11 includes; without it the pane
+says so and offers the browser. They are not offered for remote files, or when
+tty7 runs with `GPUI_DISABLE_DIRECT_COMPOSITION`. While a page is on screen a
+theme's background picture is left out.
+
 ### Where it opens
 
 The editor docks beside the terminal, taking half the space between the sidebar

@@ -148,9 +148,8 @@ fn only_get_and_head_from_the_page_itself_are_served() {
 #[test]
 fn the_root_is_the_repository_and_otherwise_the_files_folder() {
     let p = project();
-    let root = |file: &str, home: Option<&Path>| {
-        choose_root(&*p.host, &p.root.join(file), home).unwrap()
-    };
+    let root =
+        |file: &str, home: Option<&Path>| choose_root(&*p.host, &p.root.join(file), home).unwrap();
     assert_eq!(root("docs/a page.html", None), p.root);
     assert_eq!(root(".cache/report.html", None), p.root.join(".cache"));
     assert_eq!(

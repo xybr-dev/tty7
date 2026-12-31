@@ -354,7 +354,7 @@ pub(crate) struct EditorPanelState {
     /// the call site because opening is asynchronous: the click is long over
     /// by the time there is a buffer to put a cursor in.
     pending_cursor: Option<(PathBuf, u32, u32)>,
-    /// A file to show as its page once it is open (see `web`).
+    /// The file the open about to start should show as its page (see `web`).
     pending_page: Option<PathBuf>,
     web: web::WebPages,
     bar: Option<EditorBar>,
@@ -1254,13 +1254,6 @@ impl Tty7App {
         place_cursor(input, position, CURSOR_SCROLL_ATTEMPTS, window, cx);
     }
 
-    fn apply_pending_page(&mut self, id: BufferId, requested: &Path, cx: &mut Context<Self>) {
-        if self.editor.pending_page.as_deref() == Some(requested) {
-            self.editor.pending_page = None;
-            self.editor_show_page(id, cx);
-        }
-    }
-
     pub(crate) fn open_file_in_editor(
         &mut self,
         path: &Path,
@@ -1286,10 +1279,14 @@ impl Tty7App {
             return;
         };
         self.raise_code_overlay();
+        // Asked of this open only: one that fails leaves nothing behind.
+        let as_page = self.editor.pending_page.take().is_some_and(|p| p == path);
         if let Some(id) = self.buffer_at(host.id(), path) {
             self.editor_show_in_tab(tab, id, true, window, cx);
             self.apply_pending_cursor(id, path, window, cx);
-            self.apply_pending_page(id, path, cx);
+            if as_page {
+                self.editor_show_page(id, cx);
+            }
             return;
         }
         let p = path.to_path_buf();
@@ -1308,7 +1305,9 @@ impl Tty7App {
                     // named a symlink would otherwise lose the line it asked
                     // for.
                     app.apply_pending_cursor(id, &requested, window, cx);
-                    app.apply_pending_page(id, &requested, cx);
+                    if as_page {
+                        app.editor_show_page(id, cx);
+                    }
                 }
                 Err(EditorOpenError::NotText(path)) => {
                     app.open_outside_the_editor(host_id, &path, window, cx);

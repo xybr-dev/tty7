@@ -2621,8 +2621,8 @@ impl Tty7App {
                         let app = app.clone();
                         let p = p.clone();
                         move |_, window, cx| {
-                            let _ = app
-                                .update(cx, |this, cx| this.open_page_in_editor(&p, window, cx));
+                            let _ =
+                                app.update(cx, |this, cx| this.open_page_in_editor(&p, window, cx));
                         }
                     }),
                 );

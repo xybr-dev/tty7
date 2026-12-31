@@ -9995,10 +9995,11 @@ impl Render for Tty7App {
             .map_or(0., |_| document_dock_px.unwrap_or_default());
 
         // The terminals under a filling editor would show in the page's gap.
-        // Hidden, not dropped: they keep their size.
+        // Painted clear, not dropped or hidden: they keep their size, and their
+        // focus and key handling.
         let page = self.page_gaps();
         let body_area = body_area.when(page.is_some() && document_dock_px.is_none(), |d| {
-            d.invisible()
+            d.opacity(0.)
         });
         crate::ui::theme::set_page_on_screen(window, page.is_some(), cx);
 
@@ -10162,9 +10163,9 @@ impl Render for Tty7App {
                 .flex()
                 .flex_col()
                 .map(|root| match page {
-                    Some(gaps) => root.child(crate::ui::code_editor::web::around_pages(
-                        window_bg, gaps,
-                    )),
+                    Some(gaps) => {
+                        root.child(crate::ui::code_editor::web::around_pages(window_bg, gaps))
+                    }
                     None => root.bg(window_bg),
                 })
                 .text_color(cx.theme().foreground)
@@ -10674,7 +10675,7 @@ impl Render for Tty7App {
 }
 
 /// Whether a menu has the focus, by the key contexts down to it.
-fn menu_or_prompt_open(contexts: &[gpui::KeyContext]) -> bool {
+pub(crate) fn menu_or_prompt_open(contexts: &[gpui::KeyContext]) -> bool {
     contexts
         .iter()
         .any(|c| c.contains("PopupMenu") || c.contains(crate::ui::prompt::KEY_CONTEXT))

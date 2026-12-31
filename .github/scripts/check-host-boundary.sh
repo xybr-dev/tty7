@@ -53,6 +53,10 @@ src/ui/presets.rs|std::fs::
 src/ui/presets.rs|.is_absolute()
 src/ui/app.rs|std::fs::create_dir_all
 
+# Test fixtures written into the local temp dir, in a test file of its own
+# (which the scan cannot tell from shipped code).
+src/ui/code_editor/web/tests.rs|std::fs::write
+
 # The editor's record of which files each tab had open is app state under the
 # local config dir, like the themes above — not a file in any workspace.
 src/ui/editor_session.rs|std::fs::read

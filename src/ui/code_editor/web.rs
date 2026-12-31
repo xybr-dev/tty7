@@ -157,9 +157,8 @@ impl WebPages {
 
 /// `area` less every one of `holes`, as rectangles that do not overlap.
 fn around(area: Bounds<Pixels>, holes: &[Bounds<Pixels>]) -> Vec<Bounds<Pixels>> {
-    let rect = |left, top, right, bottom| {
-        Bounds::from_corners(point(left, top), point(right, bottom))
-    };
+    let rect =
+        |left, top, right, bottom| Bounds::from_corners(point(left, top), point(right, bottom));
     let mut rest = vec![area];
     for hole in holes {
         rest = rest

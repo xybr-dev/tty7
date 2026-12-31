@@ -26,9 +26,7 @@ use windows061::Win32::UI::Input::KeyboardAndMouse::{
 use windows061::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_KEYDOWN, WM_SYSKEYDOWN};
 use windows061::core::{BOOL, HSTRING, Interface as _, PWSTR};
 use wry::dpi::{PhysicalPosition, PhysicalSize};
-use wry::{
-    WebViewBuilder, WebViewBuilderExtWindows as _, WebViewExtWindows as _,
-};
+use wry::{WebViewBuilder, WebViewBuilderExtWindows as _, WebViewExtWindows as _};
 
 use super::{BufferId, Event};
 pub(super) use rules::{Site, locate};

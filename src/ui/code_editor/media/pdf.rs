@@ -8,7 +8,6 @@
 //! content is never given another (see [`STUCK`]).
 
 use std::collections::{BTreeMap, HashSet};
-use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
@@ -20,12 +19,17 @@ use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Context, KeyDownEvent, Pixels, Point, RenderImage, Task, Window, div, img, px,
 };
+use gpui_component::ActiveTheme as _;
 use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_syntax::Pdf;
 use hayro::hayro_syntax::page::Page;
 use hayro::{PixmapSettings, RenderCache, RenderSettings, vello_cpu};
 
-use super::{Info, MAX_TEXTURE_SIDE, Media, MediaView, Opened, State, enforce_budget};
+use super::{
+    Info, MAX_TEXTURE_SIDE, MIN_ZOOM, Media, MediaView, Mode, Opened, Sniffed, State,
+    enforce_budget,
+};
+use crate::ui::code_editor::Fingerprint;
 use crate::ui::editor_text;
 use crate::ui::i18n::{L10nKey, t};
 
@@ -43,7 +47,6 @@ const PX_PER_POINT: f32 = 96. / 72.;
 /// Fit width stops here, so a narrow page is not blown up across a wide pane.
 const MAX_FIT: f32 = 2.;
 const MAX_ZOOM: f32 = 8.;
-const MIN_ZOOM: f32 = 0.1;
 /// Past this a page's texture stops growing and is scaled up instead.
 const MAX_PAGE_PIXELS: f32 = 16_000_000.;
 /// How long opening, or drawing one page, may take.
@@ -53,23 +56,19 @@ const SETTLE: Duration = Duration::from_millis(150);
 /// What an arrow key scrolls.
 const LINE: f32 = 40.;
 
+/// How many stuck threads one run of the app may leave behind.
+const MAX_ABANDONED: usize = 4;
+/// hayro's glyph cache only grows, so it is thrown away this often.
+const CACHE_PAGES: usize = 64;
+
 /// Each page's size in points, upright.
 type Sizes = Arc<Vec<(f32, f32)>>;
-/// Tells one content from another without keeping it.
-type Print = (u64, usize);
-
 /// Content that overran, with its page sizes if it got as far as having them.
 /// App-wide and for good: closing and reopening a file must not start a second
 /// thread beside the one still stuck on it.
-static STUCK: Mutex<Vec<(Print, Sizes)>> = Mutex::new(Vec::new());
+static STUCK: Mutex<Vec<(Fingerprint, Sizes)>> = Mutex::new(Vec::new());
 
-fn fingerprint(bytes: &[u8]) -> Print {
-    let mut hasher = DefaultHasher::new();
-    bytes.hash(&mut hasher);
-    (hasher.finish(), bytes.len())
-}
-
-fn mark_stuck(print: Print, sizes: Sizes) {
+fn mark_stuck(print: Fingerprint, sizes: Sizes) {
     log::warn!("editor: a PDF took too long and will not be drawn again");
     STUCK
         .lock()
@@ -82,30 +81,40 @@ pub(super) fn has_pdf_extension(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
 }
 
-/// By content. A header further in than the first byte is also what source code
-/// that merely mentions one looks like, so there the file must be named a PDF
-/// or not be text.
+/// By content. A header behind anything but a byte order mark or blank space
+/// is also what source code that merely mentions one looks like, so there the
+/// file must be named a PDF or not be text.
 fn is_pdf(path: &Path, bytes: &[u8]) -> bool {
     let head = &bytes[..bytes.len().min(HEADER_WINDOW + MAGIC.len() - 1)];
     let Some(at) = head.windows(MAGIC.len()).position(|w| w == MAGIC) else {
         return false;
     };
-    at == 0 || has_pdf_extension(path) || editor_text::decode(bytes).is_none()
+    let before = &head[..at];
+    let before = before.strip_prefix(b"\xef\xbb\xbf").unwrap_or(before);
+    before.iter().all(u8::is_ascii_whitespace)
+        || has_pdf_extension(path)
+        || editor_text::decode(bytes).is_none()
 }
 
-/// Whether the file ends the way a finished PDF does. hayro repairs what it
-/// can, so without this a file still being written would replace the whole
-/// document with its first few pages.
+/// Whether the file ends the way a finished PDF does: nothing of a PDF after
+/// its last end marker, though junk may follow. hayro repairs what it can, so
+/// without this a file still being written — or appended to — would replace the
+/// whole document with part of the new one.
 pub(super) fn is_complete(bytes: &[u8]) -> bool {
-    let tail = &bytes[bytes.len().saturating_sub(HEADER_WINDOW)..];
-    tail.windows(5).any(|w| w == b"%%EOF")
+    const END: &[u8] = b"%%EOF";
+    let Some(at) = bytes.windows(END.len()).rposition(|w| w == END) else {
+        return false;
+    };
+    let after = &bytes[at + END.len()..];
+    ![&b" obj"[..], b"xref", b"stream"]
+        .iter()
+        .any(|mark| after.windows(mark.len()).any(|w| w == *mark))
 }
 
-/// The PDF in `bytes`, or the bytes back: not one, damaged, or locked with a
-/// password. Without `decode` it is not parsed. Runs on the host's thread.
-pub(super) fn read(path: &Path, bytes: Vec<u8>, decode: bool) -> Result<Opened, Vec<u8>> {
+/// The PDF in `bytes`, if it is one. Without `decode` it is not parsed.
+pub(super) fn read(path: &Path, bytes: Vec<u8>, decode: bool) -> Sniffed {
     if !is_pdf(path, &bytes) {
-        return Err(bytes);
+        return Sniffed::Other(bytes);
     }
     let info = Info {
         width: 0,
@@ -114,15 +123,14 @@ pub(super) fn read(path: &Path, bytes: Vec<u8>, decode: bool) -> Result<Opened, 
         pdf: true,
     };
     if !decode {
-        return Ok(Opened { info, media: None });
+        return Sniffed::Media(Opened { info, media: None });
     }
-    let data = Arc::new(bytes);
-    match Document::open(data.clone()) {
-        Some(document) => Ok(Opened {
+    match Document::open(Arc::new(bytes)) {
+        Some(document) => Sniffed::Media(Opened {
             info,
             media: Some(Media::Pdf(document)),
         }),
-        None => Err(Arc::unwrap_or_clone(data)),
+        None => Sniffed::UnreadablePdf,
     }
 }
 
@@ -130,6 +138,8 @@ pub(super) fn read(path: &Path, bytes: Vec<u8>, decode: bool) -> Result<Opened, 
 struct Job {
     page: usize,
     size: (u32, u32),
+    /// Device pixels to a point, which is what the glyph cache is keyed by.
+    scale: f32,
     /// Set by the worker, so the watchdog need not ask the document, which may
     /// be gone by then.
     done: Arc<AtomicBool>,
@@ -157,7 +167,7 @@ impl Tile {
 /// A parsed PDF: the way to its worker, and the pages drawn so far. Dropping it
 /// closes the channel the worker waits on, which ends the thread.
 pub(in crate::ui::code_editor) struct Document {
-    print: Print,
+    print: Fingerprint,
     file_len: u64,
     sizes: Sizes,
     /// `None` once the worker is stuck or gone.
@@ -165,41 +175,65 @@ pub(in crate::ui::code_editor) struct Document {
     replies: smol::channel::Receiver<Reply>,
     tiles: BTreeMap<usize, Tile>,
     failed: HashSet<usize>,
-    busy: bool,
+    /// The flag of the job in flight, which also tells its watchdog from any
+    /// other's.
+    busy: Option<Arc<AtomicBool>>,
+    /// Running while the zoom is still changing.
+    settle: Option<Task<()>>,
     listen: Option<Task<()>>,
     #[cfg(test)]
     worker: std::sync::Weak<()>,
 }
 
 impl Document {
-    fn open(data: Arc<Vec<u8>>) -> Option<Self> {
-        let print = fingerprint(&data);
-        let file_len = data.len() as u64;
-        let (jobs, job_queue) = mpsc::channel();
-        let (reply, replies) = smol::channel::unbounded();
-        let mut document = Self {
+    /// A document with no worker yet.
+    fn new(print: Fingerprint, sizes: Sizes, replies: smol::channel::Receiver<Reply>) -> Self {
+        Self {
             print,
-            file_len,
-            sizes: Sizes::default(),
+            file_len: 0,
+            sizes,
             jobs: None,
             replies,
             tiles: BTreeMap::new(),
             failed: HashSet::new(),
-            busy: false,
+            busy: None,
+            settle: None,
             listen: None,
             #[cfg(test)]
             worker: Default::default(),
-        };
-        let stuck = STUCK
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .find(|(p, _)| *p == print)
-            .map(|(_, sizes)| sizes.clone());
-        if let Some(sizes) = stuck {
-            document.sizes = sizes;
-            return (!document.sizes.is_empty()).then_some(document);
         }
+    }
+
+    fn open(data: Arc<Vec<u8>>) -> Option<Self> {
+        // Tests leave more threads hanging than any one run of the app may.
+        let limit = if cfg!(test) {
+            usize::MAX
+        } else {
+            MAX_ABANDONED
+        };
+        Self::open_within(data, limit)
+    }
+
+    /// Parses `data` on a new worker, unless that content is known to stick or
+    /// `limit` threads are stuck already: then there is a document to show the
+    /// message in, without a thread. `None` for what will not parse.
+    fn open_within(data: Arc<Vec<u8>>, limit: usize) -> Option<Self> {
+        let print = Fingerprint::of_bytes(&data);
+        {
+            let stuck = STUCK.lock().unwrap_or_else(PoisonError::into_inner);
+            let unable = |sizes| Self::new(print, sizes, smol::channel::unbounded().1);
+            if let Some((_, sizes)) = stuck.iter().find(|(p, _)| *p == print) {
+                return (!sizes.is_empty()).then(|| unable(sizes.clone()));
+            }
+            if stuck.len() >= limit {
+                return Some(unable(Sizes::default()));
+            }
+        }
+        let file_len = data.len() as u64;
+        let (jobs, job_queue) = mpsc::channel();
+        let (reply, replies) = smol::channel::unbounded();
+        let mut document = Self::new(print, Sizes::default(), replies);
+        document.file_len = file_len;
         let (opened, sizes) = mpsc::channel();
         #[cfg(test)]
         let token = {
@@ -228,6 +262,26 @@ impl Document {
         Some(document)
     }
 
+    /// Whether there is not so much as a page to show.
+    pub(super) fn is_blank(&self) -> bool {
+        self.sizes.is_empty()
+    }
+
+    /// No more pages will be drawn, so none from before a reload may stay up
+    /// posing as this file's.
+    fn give_up(&mut self, mut window: Option<&mut Window>, cx: &mut App) {
+        self.jobs = None;
+        self.busy = None;
+        self.settle = None;
+        self.tiles.retain(|_, tile| {
+            let stale = tile.size == (0, 0);
+            if stale {
+                cx.drop_image(tile.image.clone(), window.as_deref_mut());
+            }
+            !stale
+        });
+    }
+
     /// The file and its textures, for the budget.
     pub(super) fn held_bytes(&self) -> u64 {
         self.file_len + self.tiles.values().map(Tile::bytes).sum::<u64>()
@@ -242,6 +296,9 @@ impl Document {
     /// Keeps the replaced document's pages up, as stale ones, until this one
     /// has drawn its own — a rebuild should not blink.
     pub(super) fn inherit(&mut self, old: &mut Document) {
+        if self.jobs.is_none() {
+            return;
+        }
         let kept = old.tiles.split_off(&self.sizes.len());
         self.tiles = std::mem::replace(&mut old.tiles, kept);
         for tile in self.tiles.values_mut() {
@@ -253,7 +310,7 @@ impl Document {
 /// The worker: parses, says how large the pages are, then draws what it is
 /// asked for until the document is dropped.
 fn work(
-    _print: Print,
+    _print: Fingerprint,
     data: Arc<Vec<u8>>,
     opened: mpsc::Sender<Sizes>,
     jobs: mpsc::Receiver<Job>,
@@ -271,7 +328,13 @@ fn work(
         return;
     }
     let mut cache = RenderCache::new();
+    let (mut scale, mut drawn_with_it) = (0., 0);
     while let Ok(job) = jobs.recv() {
+        if cache_is_spent(scale, job.scale, drawn_with_it) {
+            cache = RenderCache::new();
+            (scale, drawn_with_it) = (job.scale, 0);
+        }
+        drawn_with_it += 1;
         let drawn = catch_unwind(AssertUnwindSafe(|| {
             #[cfg(test)]
             tests::inject(_print, job.page);
@@ -293,6 +356,10 @@ fn work(
             break;
         }
     }
+}
+
+fn cache_is_spent(scale: f32, next: f32, drawn: usize) -> bool {
+    scale != next || drawn >= CACHE_PAGES
 }
 
 fn draw<'a>(
@@ -330,8 +397,33 @@ pub(super) struct View {
     /// The page at the top of the pane, and how far down it in page heights.
     /// `None` is the very top.
     at: Option<(usize, f32)>,
-    /// Running while the zoom is still changing.
-    settle: Option<Task<()>>,
+    /// How far the pages' centre is from the pane's.
+    pan_x: f32,
+}
+
+impl View {
+    /// Back to the middle, sideways.
+    pub(super) fn centre(&mut self) {
+        self.pan_x = 0.;
+    }
+}
+
+/// The scale at which the median page fills a pane `width` wide, so that one
+/// landscape page does not shrink all the portrait ones. Wider pages overflow.
+fn fit_scale(points: &[(f32, f32)], width: f32) -> f32 {
+    let room = width - 2. * GAP;
+    if room <= 0. || points.is_empty() {
+        return 1.;
+    }
+    let mut widths: Vec<f32> = points.iter().map(|p| p.0).collect();
+    let middle = (widths.len() - 1) / 2;
+    let (_, median, _) = widths.select_nth_unstable_by(middle, f32::total_cmp);
+    (room / (*median * PX_PER_POINT)).min(MAX_FIT)
+}
+
+/// `at`, moved within a pane at `origin` to the nearest whole device pixel.
+fn snap(origin: f32, at: f32, factor: f32) -> f32 {
+    ((origin + at) * factor).round() / factor - origin
 }
 
 /// The pages stacked at one scale, in pane pixels from the top of the first
@@ -348,14 +440,7 @@ struct Layout {
 impl Layout {
     fn new(points: &[(f32, f32)], pane: (f32, f32), zoom: Option<f32>) -> Self {
         let widest = points.iter().map(|p| p.0).fold(1., f32::max);
-        let scale = zoom.unwrap_or_else(|| {
-            let room = pane.0 - 2. * GAP;
-            if room > 0. {
-                (room / (widest * PX_PER_POINT)).min(MAX_FIT)
-            } else {
-                1.
-            }
-        });
+        let scale = zoom.unwrap_or_else(|| fit_scale(points, pane.0));
         let k = scale * PX_PER_POINT;
         let sizes: Vec<(f32, f32)> = points.iter().map(|(w, h)| (w * k, h * k)).collect();
         let mut height = GAP;
@@ -436,6 +521,31 @@ impl Layout {
         pan.clamp(-reach, reach)
     }
 
+    /// Where a page goes in the pane, as left, top, width and height. A
+    /// texture drawn for exactly this size lands pixel for pixel: anything
+    /// else would have it resampled, and the text soft.
+    fn rect(
+        &self,
+        page: usize,
+        (x, y): (f32, f32),
+        origin: (f32, f32),
+        factor: f32,
+        drawn: Option<(u32, u32)>,
+    ) -> (f32, f32, f32, f32) {
+        let (w, h) = self.sizes[page];
+        let (left, top) = ((self.pane.0 - w) / 2. + x, self.tops[page] - y);
+        let exact = ((w * factor) as u32, (h * factor) as u32);
+        match drawn.filter(|size| *size == exact) {
+            Some((width, height)) => (
+                snap(origin.0, left, factor),
+                snap(origin.1, top, factor),
+                width as f32 / factor,
+                height as f32 / factor,
+            ),
+            None => (left, top, w, h),
+        }
+    }
+
     /// The texture a page wants on a screen with `factor` pixels to the point.
     fn texture(&self, page: usize, factor: f32) -> (u32, u32) {
         let (w, h) = (self.sizes[page].0 * factor, self.sizes[page].1 * factor);
@@ -450,14 +560,19 @@ impl Layout {
 impl MediaView {
     /// The pages as they lie now, with how far down and across the pane is.
     fn layout(&self) -> Option<(Layout, f32, f32)> {
-        let view = self.pdf.as_ref().filter(|v| !v.sizes.is_empty())?;
+        let Mode::Pdf(view) = &self.mode else {
+            return None;
+        };
+        if view.sizes.is_empty() {
+            return None;
+        }
         let pane = (
             f32::from(self.bounds.size.width),
             f32::from(self.bounds.size.height),
         );
         let layout = Layout::new(&view.sizes, pane, self.zoom);
         let y = layout.y(view.at);
-        let x = layout.hold_x(f32::from(self.pan.x));
+        let x = layout.hold_x(view.pan_x);
         Some((layout, y, x))
     }
 
@@ -468,7 +583,7 @@ impl MediaView {
 
     /// Takes a newly parsed document: notes its pages and listens for what its worker draws.
     pub(super) fn pdf_adopt(&mut self, document: &mut Document, cx: &mut Context<Self>) {
-        let Some(view) = &mut self.pdf else {
+        let Mode::Pdf(view) = &mut self.mode else {
             return;
         };
         // The position is only held to the page count where it is used, so a
@@ -496,7 +611,7 @@ impl MediaView {
         let Some(document) = self.document() else {
             return;
         };
-        document.busy = false;
+        document.busy = None;
         let old = match reply.image {
             Some(image) => document.tiles.insert(
                 reply.page,
@@ -516,11 +631,14 @@ impl MediaView {
         cx.notify();
     }
 
-    fn stuck(&mut self, print: Print, page: usize, cx: &mut Context<Self>) {
-        let Some(document) = self.document().filter(|d| d.print == print) else {
+    /// The job flagged `done` overran. Only the document still waiting on it
+    /// is affected: the same bytes read again have a worker of their own.
+    fn stuck(&mut self, done: &Arc<AtomicBool>, page: usize, cx: &mut Context<Self>) {
+        let waiting = |d: &&mut Document| d.busy.as_ref().is_some_and(|b| Arc::ptr_eq(b, done));
+        let Some(document) = self.document().filter(waiting) else {
             return;
         };
-        document.jobs = None;
+        document.give_up(None, cx);
         // So the message shows where the page was, not an old drawing of it.
         if let Some(tile) = document.tiles.remove(&page) {
             cx.drop_image(tile.image, None);
@@ -530,20 +648,18 @@ impl MediaView {
 
     /// Asks the worker, when it is idle, for the most wanted page that is
     /// missing or drawn at another size.
-    fn pump(&mut self, factor: f32, cx: &mut Context<Self>) {
-        let Some((layout, y, _)) = self.layout() else {
-            return;
-        };
+    fn pump(&mut self, layout: &Layout, y: f32, window: &mut Window, cx: &mut Context<Self>) {
         if layout.pane.0 <= 0. || layout.pane.1 <= 0. {
             return;
         }
-        let settling = self.pdf.as_ref().is_some_and(|v| v.settle.is_some());
+        let factor = window.scale_factor();
         let Some(document) = self.document() else {
             return;
         };
-        if document.busy {
+        if document.busy.is_some() {
             return;
         }
+        let settling = document.settle.is_some();
         let next = layout.wanted(y).into_iter().find_map(|page| {
             if document.failed.contains(&page) {
                 return None;
@@ -562,20 +678,21 @@ impl MediaView {
         let job = Job {
             page,
             size,
+            scale: layout.scale * factor,
             done: done.clone(),
         };
         if jobs.send(job).is_err() {
-            document.jobs = None;
+            document.give_up(Some(window), cx);
             return;
         }
-        document.busy = true;
+        document.busy = Some(done.clone());
         let (print, sizes) = (document.print, document.sizes.clone());
         // Detached: it has to fire even if the document is let go meanwhile.
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(TIMEOUT).await;
             if !done.load(Ordering::SeqCst) {
                 mark_stuck(print, sizes);
-                let _ = this.update(cx, |view, cx| view.stuck(print, page, cx));
+                let _ = this.update(cx, |view, cx| view.stuck(&done, page, cx));
             }
         })
         .detach();
@@ -584,27 +701,18 @@ impl MediaView {
     /// The zoom or the pane changed: hold redraws until it stops changing, and
     /// stretch what there is meanwhile.
     pub(super) fn pdf_settle(&mut self, cx: &mut Context<Self>) {
-        if self.document().is_none_or(|d| d.tiles.is_empty()) {
-            return;
-        }
-        let Some(view) = &mut self.pdf else {
+        let Some(document) = self.document().filter(|d| !d.tiles.is_empty()) else {
             return;
         };
-        view.settle = Some(cx.spawn(async move |this, cx| {
+        document.settle = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SETTLE).await;
             let _ = this.update(cx, |this, cx| {
-                if let Some(view) = &mut this.pdf {
-                    view.settle = None;
+                if let Some(document) = this.document() {
+                    document.settle = None;
                     cx.notify();
                 }
             });
         }));
-    }
-
-    pub(super) fn pdf_stop_settling(&mut self) {
-        if let Some(view) = &mut self.pdf {
-            view.settle = None;
-        }
     }
 
     /// Zooms to `scale`, keeping what is under `anchor` (from the pane's
@@ -618,30 +726,32 @@ impl MediaView {
         let Some((was, y, x)) = self.layout() else {
             return;
         };
-        let fit = Layout::new(&self.pdf.as_ref().expect("laid out").sizes, was.pane, None);
-        let scale = scale.clamp(fit.scale.min(MIN_ZOOM), MAX_ZOOM);
+        let Mode::Pdf(view) = &self.mode else {
+            return;
+        };
+        let floor = fit_scale(&view.sizes, was.pane.0).min(MIN_ZOOM);
+        let scale = scale.clamp(floor, MAX_ZOOM);
         let (ax, ay) = (f32::from(anchor.x), f32::from(anchor.y));
         let down = was.pane.1 / 2. + ay;
         let at = was.locate(y + down);
         self.zoom = Some(scale);
-        self.pan.x = px(ax - (ax - x) * scale / was.scale);
-        if let Some((now, ..)) = self.layout() {
+        self.pan_to(ax - (ax - x) * scale / was.scale);
+        if let Some((now, _, x)) = self.layout() {
             self.scroll_to(&now, now.point_of(at) - down);
-            self.pan.x = px(now.hold_x(f32::from(self.pan.x)));
+            self.pan_to(x);
         }
         self.pdf_settle(cx);
         cx.notify();
     }
 
-    pub(super) fn pdf_zoom_fit(&mut self, cx: &mut Context<Self>) {
-        self.zoom = None;
-        self.pan = Point::default();
-        self.pdf_settle(cx);
-        cx.notify();
+    fn pan_to(&mut self, x: f32) {
+        if let Mode::Pdf(view) = &mut self.mode {
+            view.pan_x = x;
+        }
     }
 
     fn scroll_to(&mut self, layout: &Layout, y: f32) {
-        if let Some(view) = &mut self.pdf {
+        if let Mode::Pdf(view) = &mut self.mode {
             view.at = Some(layout.locate(y.clamp(0., layout.max_y())));
         }
     }
@@ -655,7 +765,7 @@ impl MediaView {
         if delta.y != px(0.) {
             self.scroll_to(&layout, y - f32::from(delta.y));
         }
-        self.pan.x = px(layout.hold_x(x + f32::from(delta.x)));
+        self.pan_to(layout.hold_x(x + f32::from(delta.x)));
         cx.notify();
     }
 
@@ -672,12 +782,14 @@ impl MediaView {
         };
         let page = page.clamp(1, layout.tops.len()) - 1;
         self.scroll_to(&layout, layout.tops[page] - GAP);
+        // Sideways too, or a narrow page could be left off screen.
+        self.pan_to(0.);
         cx.notify();
     }
 
     pub(super) fn pdf_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         // A chord belongs to the app.
-        if self.pdf.is_none() || event.keystroke.modifiers.modified() {
+        if event.keystroke.modifiers.modified() {
             return;
         }
         let Some((layout, y, x)) = self.layout() else {
@@ -697,7 +809,7 @@ impl MediaView {
         };
         cx.stop_propagation();
         self.scroll_to(&layout, to_y);
-        self.pan.x = px(layout.hold_x(to_x));
+        self.pan_to(layout.hold_x(to_x));
         cx.notify();
     }
 
@@ -723,18 +835,14 @@ impl MediaView {
             .collect();
         spare.sort_by_key(|page| std::cmp::Reverse(page.abs_diff(here)));
         let mut freed = 0;
-        let mut gone = Vec::new();
         for page in spare {
             if freed >= excess {
                 break;
             }
             if let Some(tile) = document.tiles.remove(&page) {
                 freed += tile.bytes();
-                gone.push(tile.image);
+                cx.drop_image(tile.image, window.as_deref_mut());
             }
-        }
-        for image in gone {
-            cx.drop_image(image, window.as_deref_mut());
         }
         freed
     }
@@ -745,21 +853,29 @@ impl MediaView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        self.pump(window.scale_factor(), cx);
         let Some((layout, y, x)) = self.layout() else {
             return Vec::new();
         };
+        self.pump(&layout, y, window, cx);
+        let factor = window.scale_factor();
+        let origin = (
+            f32::from(self.bounds.origin.x),
+            f32::from(self.bounds.origin.y),
+        );
+        let border = cx.theme().border;
         let Some(document) = self.document() else {
             return Vec::new();
         };
         layout
             .visible(y)
             .map(|page| {
-                let (w, h) = layout.sizes[page];
+                let tile = document.tiles.get(&page);
+                let (left, top, w, h) =
+                    layout.rect(page, (x, y), origin, factor, tile.map(|t| t.size));
                 let sheet = div()
                     .absolute()
-                    .left(px((layout.pane.0 - w) / 2. + x))
-                    .top(px(layout.tops[page] - y))
+                    .left(px(left))
+                    .top(px(top))
                     .w(px(w))
                     .h(px(h))
                     .bg(gpui::white());
@@ -773,7 +889,7 @@ impl MediaView {
                         .text_color(gpui::rgb(0x606060))
                         .child(t(key))
                 };
-                match document.tiles.get(&page) {
+                match tile {
                     Some(tile) => sheet.child(img(tile.image.clone()).size_full()),
                     None if document.failed.contains(&page) => {
                         sheet.child(message(L10nKey::EditorPdfPageFailed))
@@ -783,6 +899,18 @@ impl MediaView {
                     }
                     None => sheet,
                 }
+                // Around the page rather than on it, which would shrink the
+                // texture: a light theme's pane is nearly white too.
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(-1.))
+                        .top(px(-1.))
+                        .w(px(w + 2.))
+                        .h(px(h + 2.))
+                        .border_1()
+                        .border_color(border),
+                )
                 .into_any_element()
             })
             .collect()
@@ -796,12 +924,12 @@ mod tests {
     use gpui::{Entity, TestAppContext, VisualTestContext};
 
     use super::super::PictureCache;
-    use super::super::gpui_tests::{fixture, never_written, open, png, view_of};
+    use super::super::gpui_tests::{fixture, never_written, open, png, restore, view_of};
     use super::*;
     use crate::ui::app::Tty7App;
     use crate::ui::app::test_window::harness_with_tabs;
     use crate::ui::code_editor::tests::{settle, test_real_dir, wait};
-    use crate::ui::editor_session::{self, TabEditor};
+    use crate::ui::editor_session::TabEditor;
 
     /// What a test wants to go wrong when a page is drawn.
     enum Fault {
@@ -810,20 +938,20 @@ mod tests {
         Hang(Arc<AtomicBool>),
     }
 
-    static FAULTS: Mutex<Vec<(Print, usize, Fault)>> = Mutex::new(Vec::new());
+    static FAULTS: Mutex<Vec<(Fingerprint, usize, Fault)>> = Mutex::new(Vec::new());
 
-    pub(super) fn inject(print: Print, page: usize) {
-        let release = {
-            let faults = FAULTS.lock().unwrap_or_else(PoisonError::into_inner);
-            match faults.iter().find(|f| f.0 == print && f.1 == page) {
-                Some((.., Fault::Panic)) => None,
-                Some((.., Fault::Hang(release))) => Some(release.clone()),
+    /// Each fault fires once, so the same bytes read again draw normally.
+    pub(super) fn inject(print: Fingerprint, page: usize) {
+        let fault = {
+            let mut faults = FAULTS.lock().unwrap_or_else(PoisonError::into_inner);
+            match faults.iter().position(|f| f.0 == print && f.1 == page) {
+                Some(at) => faults.remove(at).2,
                 None => return,
             }
         };
-        match release {
-            None => panic!("injected page panic"),
-            Some(release) => {
+        match fault {
+            Fault::Panic => panic!("injected page panic"),
+            Fault::Hang(release) => {
                 while !release.load(Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(10));
                 }
@@ -835,14 +963,21 @@ mod tests {
         FAULTS
             .lock()
             .unwrap()
-            .push((fingerprint(bytes), page, fault));
+            .push((Fingerprint::of_bytes(bytes), page, fault));
+    }
+
+    /// Hangs that page until the flag it gives is raised.
+    fn hang(bytes: &[u8], page: usize) -> Arc<AtomicBool> {
+        let release = Arc::new(AtomicBool::new(false));
+        fault(bytes, page, Fault::Hang(release.clone()));
+        release
     }
 
     struct Sheet {
         width: u32,
         height: u32,
         rotate: u32,
-        content: &'static str,
+        content: String,
     }
 
     fn sheet(width: u32, height: u32) -> Sheet {
@@ -850,7 +985,7 @@ mod tests {
             width,
             height,
             rotate: 0,
-            content: "",
+            content: String::new(),
         }
     }
 
@@ -906,6 +1041,15 @@ mod tests {
         pdf(&(0..n).map(|_| sheet(width, width * 6)).collect::<Vec<_>>())
     }
 
+    /// Like `tall`, with every page filled with one colour.
+    fn painted(n: usize, width: u32, rgb: &str) -> Vec<u8> {
+        let page = || Sheet {
+            content: format!("{rgb} rg 0 0 {width} {} re f", width * 6),
+            ..sheet(width, width * 6)
+        };
+        pdf(&(0..n).map(|_| page()).collect::<Vec<_>>())
+    }
+
     fn locked() -> Vec<u8> {
         let (key, id) = ("ab".repeat(32), "cd".repeat(16));
         assemble(
@@ -917,8 +1061,18 @@ mod tests {
         )
     }
 
-    fn parsed(name: &str, bytes: Vec<u8>) -> Result<Opened, Vec<u8>> {
+    fn parsed(name: &str, bytes: Vec<u8>) -> Sniffed {
         super::super::read_file(Path::new(name), bytes, true)
+    }
+
+    fn document(name: &str, bytes: Vec<u8>) -> Option<Document> {
+        match parsed(name, bytes) {
+            Sniffed::Media(Opened {
+                media: Some(Media::Pdf(document)),
+                ..
+            }) => Some(document),
+            _ => None,
+        }
     }
 
     fn drawn(view: &Entity<MediaView>, vcx: &mut VisualTestContext) -> Vec<usize> {
@@ -947,64 +1101,178 @@ mod tests {
         });
     }
 
-    fn start(
-        cx: &mut TestAppContext,
-        bytes: &[u8],
-    ) -> (
+    type Opening = (
         tempfile::TempDir,
         PathBuf,
         Entity<Tty7App>,
         VisualTestContext,
         Entity<MediaView>,
-    ) {
+    );
+
+    /// A PDF just opened in a window, with nothing drawn yet to wait for.
+    fn opening(cx: &mut TestAppContext, bytes: &[u8]) -> Opening {
         let (dir, file) = fixture("doc.pdf", bytes);
         let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
         crate::ui::i18n::set_locale("en");
         open(&app, &mut vcx, &file);
         let view = view_of(&app, &mut vcx);
+        (dir, file, app, vcx, view)
+    }
+
+    /// The same, once the first page is up.
+    fn start(cx: &mut TestAppContext, bytes: &[u8]) -> Opening {
+        let (dir, file, app, mut vcx, view) = opening(cx, bytes);
         until(&mut vcx, |vcx| drawn(&view, vcx).contains(&0));
         (dir, file, app, vcx, view)
+    }
+
+    fn reload(app: &Entity<Tty7App>, vcx: &mut VisualTestContext) {
+        app.update_in(vcx, |app, window, cx| {
+            let id = app.active_buffer().unwrap().id();
+            app.editor_reload_from_disk(id, window, cx)
+        });
+    }
+
+    fn idle(view: &Entity<MediaView>, vcx: &mut VisualTestContext) -> bool {
+        view.read_with(vcx, |v, _| match &v.state {
+            State::Loaded(Media::Pdf(d)) => d.jobs.is_none(),
+            _ => false,
+        })
+    }
+
+    /// The colour in the middle of a drawn page, as BGRA.
+    fn colour(view: &Entity<MediaView>, vcx: &mut VisualTestContext, page: usize) -> Vec<u8> {
+        view.read_with(vcx, |v, _| {
+            let State::Loaded(Media::Pdf(d)) = &v.state else {
+                return Vec::new();
+            };
+            d.tiles.get(&page).map_or_else(Vec::new, |tile| {
+                let size = tile.image.size(0);
+                let (w, h) = (size.width.0 as usize, size.height.0 as usize);
+                tile.image.as_bytes(0).unwrap()[(h / 2 * w + w / 2) * 4..][..4].to_vec()
+            })
+        })
     }
 
     #[test]
     fn a_pdf_is_known_by_its_content_and_only_parsed_when_asked() {
         let bytes = pdf(&[sheet(10, 10)]);
         for name in ["a.pdf", "a.bin", "a.png"] {
-            let probed = super::super::read_file(Path::new(name), bytes.clone(), false)
-                .ok()
-                .unwrap();
+            let Sniffed::Media(probed) =
+                super::super::read_file(Path::new(name), bytes.clone(), false)
+            else {
+                panic!("{name}");
+            };
             assert!(probed.info.pdf && probed.media.is_none(), "{name}");
         }
         let mut preamble = b"\0\x01junk\n".to_vec();
         preamble.extend(&bytes);
-        assert!(parsed("a.bin", preamble).is_ok());
-        for text in [
-            "just some notes saved as x.pdf\n",
-            "const MAGIC: &[u8] = b\"%PDF-\";\n",
+        assert!(document("a.bin", preamble).is_some());
+        for (name, text) in [
+            ("x.pdf", "just some notes saved as x.pdf\n"),
+            ("magic.rs", "const MAGIC: &[u8] = b\"%PDF-\";\n"),
         ] {
-            assert!(parsed("magic.rs", text.into()).is_err(), "{text}");
+            assert!(
+                matches!(parsed(name, text.into()), Sniffed::Other(_)),
+                "{text}"
+            );
         }
-        assert!(parsed("x.pdf", b"just some notes\n".to_vec()).is_err());
     }
 
     #[test]
     fn a_damaged_or_locked_pdf_is_not_opened_as_text() {
-        for bytes in [b"%PDF-1.7\nand then nothing".to_vec(), locked()] {
-            let (_dir, file) = fixture("broken.pdf", &bytes);
+        for (name, bytes) in [
+            ("broken.pdf", b"%PDF-1.7\nand then nothing".to_vec()),
+            ("locked.pdf", locked()),
+            (
+                "bom.txt",
+                b"\xef\xbb\xbf%PDF-1.7\nand then nothing".to_vec(),
+            ),
+            ("blank.txt", b"\r\n\n  %PDF-1.7\nand then nothing".to_vec()),
+            (
+                "junk.pdf",
+                b"a mail header\n%PDF-1.7\nand then nothing".to_vec(),
+            ),
+        ] {
+            let (_dir, file) = fixture(name, &bytes);
             let host = tty7_core::host::local::LocalHost::new();
             let loaded = crate::ui::code_editor::load_file(&*host, file, true);
-            assert!(matches!(
-                loaded,
-                Err(crate::ui::code_editor::EditorOpenError::NotText(_))
-            ));
+            assert!(
+                matches!(
+                    loaded,
+                    Err(crate::ui::code_editor::EditorOpenError::NotText(_))
+                ),
+                "{name}"
+            );
         }
     }
 
     #[test]
-    fn only_a_file_with_an_end_marker_counts_as_finished() {
+    fn only_a_file_with_nothing_after_its_end_marker_counts_as_finished() {
         let bytes = pdf(&[sheet(10, 10)]);
         assert!(is_complete(&bytes));
         assert!(!is_complete(&bytes[..bytes.len() - 10]));
+        let with = |tail: &[u8]| [bytes.as_slice(), tail].concat();
+        assert!(is_complete(&with(b"\r\n\n  ")));
+        assert!(is_complete(&with(&[0; 4096])), "junk, however much");
+        // An update appended to a finished file, caught part way.
+        for update in [&b"4 0 obj\n<< >>"[..], b"xref\n0 1\n", b"<< >>\nstream\n"] {
+            assert!(!is_complete(&with(update)));
+        }
+        assert!(is_complete(&with(
+            b"4 0 obj\nendobj\nstartxref\n9\n%%EOF\n"
+        )));
+    }
+
+    #[test]
+    fn no_more_than_a_few_stuck_threads_are_ever_left_behind() {
+        // With the allowance used up there is a document to say so, no thread.
+        let data = Arc::new(tall(1, 120));
+        let document = Document::open_within(data, 0).expect("something to show");
+        assert!(document.is_blank() && document.jobs.is_none());
+        assert!(document.worker.upgrade().is_none());
+    }
+
+    #[test]
+    fn the_glyph_cache_goes_with_a_new_scale_or_after_enough_pages() {
+        assert!(cache_is_spent(1., 2., 0));
+        assert!(!cache_is_spent(2., 2., CACHE_PAGES - 1));
+        assert!(cache_is_spent(2., 2., CACHE_PAGES));
+    }
+
+    #[test]
+    fn fit_width_goes_by_the_median_page() {
+        let portraits = [(300., 400.), (600., 300.), (300., 400.)];
+        assert_eq!(fit_scale(&portraits, 416.), 1.);
+        // Of two, the narrower.
+        assert_eq!(fit_scale(&portraits[..2], 416.), 1.);
+        // The wide page overflows and can be panned to its edge, no further.
+        let layout = Layout::new(&portraits, (416., 400.), None);
+        assert_eq!(layout.hold_x(500.), 200.);
+    }
+
+    #[test]
+    fn a_page_drawn_to_size_lands_on_whole_device_pixels() {
+        let layout = Layout::new(&[(301., 421.)], (500.3, 400.7), None);
+        let origin = (10.4, 33.3);
+        for factor in [1., 1.25, 1.5, 2.] {
+            let size = layout.texture(0, factor);
+            let (x, y, w, h) = layout.rect(0, (0.3, 7.7), origin, factor, Some(size));
+            let whole = |v: f32| (v - v.round()).abs() < 1e-3;
+            assert!(whole((origin.0 + x) * factor), "left at {factor}");
+            assert!(whole((origin.1 + y) * factor), "top at {factor}");
+            assert!(
+                (w * factor - size.0 as f32).abs() < 1e-3,
+                "width at {factor}"
+            );
+            assert!(
+                (h * factor - size.1 as f32).abs() < 1e-3,
+                "height at {factor}"
+            );
+            // A stale texture is stretched over the page's own size.
+            let (.., w, h) = layout.rect(0, (0., 0.), origin, factor, Some((0, 0)));
+            assert_eq!((w, h), layout.sizes[0]);
+        }
     }
 
     #[test]
@@ -1017,19 +1285,16 @@ mod tests {
 
     #[test]
     fn pages_of_mixed_sizes_and_rotations_stack_by_their_upright_size() {
-        let mut turned = sheet(200, 300);
+        let mut turned = sheet(300, 450);
         turned.rotate = 90;
-        let bytes = pdf(&[sheet(200, 300), turned, sheet(100, 100)]);
-        let Some(Media::Pdf(document)) = parsed("a.pdf", bytes).ok().unwrap().media else {
-            panic!("not a PDF");
-        };
-        assert_eq!(*document.sizes, [(200., 300.), (300., 200.), (100., 100.)]);
+        let bytes = pdf(&[sheet(300, 450), turned, sheet(150, 150)]);
+        let document = document("a.pdf", bytes).expect("a PDF");
+        assert_eq!(*document.sizes, [(300., 450.), (450., 300.), (150., 150.)]);
 
-        // Fit width goes by the widest page: 400 px for its 400 px.
-        let layout = Layout::new(&document.sizes, (416., 400.), None);
+        let layout = Layout::new(&document.sizes, (416., 600.), None);
         assert_eq!(layout.scale, 1.);
         assert_eq!(layout.tops[0], GAP);
-        let second = GAP + 400. + GAP;
+        let second = GAP + 600. + GAP;
         assert!((layout.tops[1] - second).abs() < 0.01);
         assert_eq!(layout.visible(0.), 0..1);
         assert_eq!(layout.wanted(0.), [0, 1]);
@@ -1056,7 +1321,7 @@ mod tests {
     fn a_coloured_box_lands_where_the_page_puts_it_in_bgra() {
         // Red, in the top left quarter; PDF counts up from the bottom.
         let mut box_page = sheet(40, 20);
-        box_page.content = "1 0 0 rg 0 10 20 10 re f";
+        box_page.content = "1 0 0 rg 0 10 20 10 re f".into();
         let parsed = Pdf::new(Arc::new(pdf(&[box_page]))).unwrap();
         let cache = RenderCache::new();
         let image = draw(&parsed.pages()[0], &cache, (80, 40)).unwrap();
@@ -1082,7 +1347,12 @@ mod tests {
         until(&mut vcx, |vcx| drawn(&view, vcx) == [0, 1]);
 
         app.update_in(&mut vcx, |app, window, cx| {
-            app.editor_go_to_page(window, cx);
+            // The go-to-line command, which is what the shortcut runs.
+            app.editor_go_to_line(window, cx);
+            assert!(matches!(
+                app.editor.bar.as_ref().unwrap().kind,
+                crate::ui::code_editor::BarKind::GoToPage
+            ));
             let input = app.editor.bar.as_ref().unwrap().input.clone();
             input.update(cx, |input, cx| input.set_value("3", window, cx));
             app.editor_submit_bar(window, cx);
@@ -1134,22 +1404,18 @@ mod tests {
 
     #[gpui::test]
     fn a_rebuilt_pdf_keeps_the_place_and_a_truncated_one_the_old_pages(cx: &mut TestAppContext) {
-        let (_dir, file, app, mut vcx, view) = start(cx, &tall(4, 103));
+        let red = painted(4, 103, "1 0 0");
+        let (_dir, file, app, mut vcx, view) = start(cx, &red);
         view.update(&mut vcx, |v, cx| v.go_to_page(3, cx));
         until(&mut vcx, |vcx| drawn(&view, vcx).contains(&2));
-        let id = app.read_with(&vcx, |app, _| app.active_buffer().unwrap().id());
-        let reload = |vcx: &mut VisualTestContext| {
-            app.update_in(vcx, |app, window, cx| {
-                app.editor_reload_from_disk(id, window, cx)
-            });
-        };
+        assert_eq!(colour(&view, &mut vcx, 2), [0, 0, 255, 255]);
         let pages =
             |vcx: &mut VisualTestContext| view.read_with(vcx, |v, _| v.page_position().unwrap());
         let old = worker(&view, &mut vcx);
 
-        let rebuilt = tall(5, 104);
+        let rebuilt = painted(5, 104, "0 0 1");
         std::fs::write(&file, &rebuilt[..rebuilt.len() * 2 / 3]).unwrap();
-        reload(&mut vcx);
+        reload(&app, &mut vcx);
         for _ in 0..20 {
             settle(&mut vcx);
             std::thread::sleep(Duration::from_millis(10));
@@ -1158,12 +1424,13 @@ mod tests {
         assert!(old.upgrade().is_some());
 
         std::fs::write(&file, &rebuilt).unwrap();
-        reload(&mut vcx);
+        reload(&app, &mut vcx);
         until(&mut vcx, |vcx| pages(vcx) == (3, 5));
+        until(&mut vcx, |vcx| colour(&view, vcx, 2) == [255, 0, 0, 255]);
         until(&mut vcx, |_| old.upgrade().is_none());
 
         std::fs::write(&file, tall(2, 105)).unwrap();
-        reload(&mut vcx);
+        reload(&app, &mut vcx);
         until(&mut vcx, |vcx| pages(vcx) == (2, 2));
     }
 
@@ -1171,11 +1438,7 @@ mod tests {
     fn a_page_that_panics_says_so_and_the_rest_are_drawn(cx: &mut TestAppContext) {
         let bytes = tall(3, 106);
         fault(&bytes, 0, Fault::Panic);
-        let (_dir, file) = fixture("doc.pdf", &bytes);
-        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
-        crate::ui::i18n::set_locale("en");
-        open(&app, &mut vcx, &file);
-        let view = view_of(&app, &mut vcx);
+        let (_dir, _file, _app, mut vcx, view) = opening(cx, &bytes);
         until(&mut vcx, |vcx| drawn(&view, vcx) == [1]);
         view.read_with(&vcx, |v, _| {
             let State::Loaded(Media::Pdf(d)) = &v.state else {
@@ -1188,23 +1451,14 @@ mod tests {
     #[gpui::test]
     fn a_page_that_hangs_is_given_up_on_and_never_tried_again(cx: &mut TestAppContext) {
         let bytes = tall(3, 107);
-        let release = Arc::new(AtomicBool::new(false));
-        fault(&bytes, 0, Fault::Hang(release.clone()));
-        let (_dir, file) = fixture("doc.pdf", &bytes);
-        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
-        crate::ui::i18n::set_locale("en");
-        open(&app, &mut vcx, &file);
+        let release = hang(&bytes, 0);
+        let (_dir, file, app, mut vcx, view) = opening(cx, &bytes);
         settle(&mut vcx);
-        let view = view_of(&app, &mut vcx);
         let stuck = worker(&view, &mut vcx);
 
         vcx.executor().advance_clock(TIMEOUT);
         settle(&mut vcx);
-        let idle = |v: &MediaView| match &v.state {
-            State::Loaded(Media::Pdf(d)) => d.jobs.is_none(),
-            _ => false,
-        };
-        assert!(view.read_with(&vcx, |v, _| idle(v)));
+        assert!(idle(&view, &mut vcx));
         view.update(&mut vcx, |v, cx| v.zoom_in(cx));
         settle(&mut vcx);
         assert_eq!(page(&view, &mut vcx), "1 / 3");
@@ -1215,7 +1469,7 @@ mod tests {
         settle(&mut vcx);
         open(&app, &mut vcx, &file);
         let again = view_of(&app, &mut vcx);
-        assert!(again.read_with(&vcx, |v, _| idle(v)));
+        assert!(idle(&again, &mut vcx));
         assert!(
             worker(&again, &mut vcx).upgrade().is_none(),
             "no second thread"
@@ -1223,6 +1477,71 @@ mod tests {
 
         release.store(true, Ordering::SeqCst);
         until(&mut vcx, |_| stuck.upgrade().is_none());
+    }
+
+    #[gpui::test]
+    fn an_old_watchdog_leaves_the_worker_that_replaced_its_own_alone(cx: &mut TestAppContext) {
+        let bytes = tall(2, 121);
+        let release = hang(&bytes, 0);
+        let (_dir, _file, app, mut vcx, view) = opening(cx, &bytes);
+        settle(&mut vcx);
+        let old = worker(&view, &mut vcx);
+
+        // The same bytes again: a new worker, which draws them.
+        reload(&app, &mut vcx);
+        // Until it is idle: a page still in flight would have a watchdog of its
+        // own to overrun.
+        until(&mut vcx, |vcx| drawn(&view, vcx) == [0, 1]);
+        assert!(!worker(&view, &mut vcx).ptr_eq(&old));
+
+        vcx.executor().advance_clock(TIMEOUT);
+        settle(&mut vcx);
+        assert!(!idle(&view, &mut vcx));
+        assert!(drawn(&view, &mut vcx).contains(&0));
+
+        release.store(true, Ordering::SeqCst);
+        until(&mut vcx, |_| old.upgrade().is_none());
+    }
+
+    #[gpui::test]
+    fn a_rebuild_that_hangs_shows_none_of_the_old_pages(cx: &mut TestAppContext) {
+        let (_dir, file, app, mut vcx, view) = start(cx, &tall(3, 122));
+        view.update(&mut vcx, |v, cx| v.go_to_page(3, cx));
+        until(&mut vcx, |vcx| drawn(&view, vcx).contains(&2));
+        view.update(&mut vcx, |v, cx| v.go_to_page(1, cx));
+        settle(&mut vcx);
+        let old = worker(&view, &mut vcx);
+
+        let rebuilt = tall(3, 123);
+        let release = hang(&rebuilt, 0);
+        std::fs::write(&file, &rebuilt).unwrap();
+        reload(&app, &mut vcx);
+        until(&mut vcx, |vcx| !worker(&view, vcx).ptr_eq(&old));
+        assert!(!drawn(&view, &mut vcx).is_empty(), "stale until redrawn");
+        let new = worker(&view, &mut vcx);
+
+        vcx.executor().advance_clock(TIMEOUT);
+        settle(&mut vcx);
+        assert!(idle(&view, &mut vcx));
+        assert!(drawn(&view, &mut vcx).is_empty());
+
+        release.store(true, Ordering::SeqCst);
+        until(&mut vcx, |_| new.upgrade().is_none());
+    }
+
+    #[gpui::test]
+    fn going_to_a_page_brings_it_back_to_the_middle(cx: &mut TestAppContext) {
+        // One page far wider than the rest, so it overflows at fit width.
+        let bytes = pdf(&[sheet(124, 700), sheet(1240, 700), sheet(124, 700)]);
+        let (_dir, _file, _app, mut vcx, view) = start(cx, &bytes);
+        let across =
+            |vcx: &mut VisualTestContext| view.read_with(vcx, |v, _| v.layout().unwrap().2);
+        view.update(&mut vcx, |v, cx| {
+            v.pdf_move(gpui::point(px(300.), px(0.)), cx)
+        });
+        assert!(across(&mut vcx) > 0.);
+        view.update(&mut vcx, |v, cx| v.go_to_page(3, cx));
+        assert_eq!(across(&mut vcx), 0.);
     }
 
     #[gpui::test]
@@ -1273,8 +1592,8 @@ mod tests {
             .iter()
             .map(|name| root.join(name))
             .collect();
-        std::fs::write(&files[0], &tall(1, 110)).unwrap();
-        std::fs::write(&files[1], &tall(1, 111)).unwrap();
+        std::fs::write(&files[0], tall(1, 110)).unwrap();
+        std::fs::write(&files[1], tall(1, 111)).unwrap();
         std::fs::write(&files[2], b"%PDF-1.7\nand then nothing").unwrap();
         let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
         crate::ui::i18n::set_locale("en");
@@ -1284,26 +1603,7 @@ mod tests {
             visible: true,
             split: None,
         };
-        let tab = app.read_with(&vcx, |app, _| app.tabs[0].tree_id.get());
-        vcx.update(|_, cx| editor_session::put(cx, tab, state));
-        app.update_in(&mut vcx, |app, window, cx| {
-            app.editor.restored.remove(&tab);
-            app.editor_restore_active(window, cx);
-        });
-        until(&mut vcx, |vcx| {
-            app.read_with(vcx, |app, cx| {
-                app.active_media()
-                    .is_some_and(|v| v.read(cx).held_bytes().is_some())
-            })
-        });
-        let views: Vec<Entity<MediaView>> = app.read_with(&vcx, |app, _| {
-            app.tab_code()
-                .unwrap()
-                .files
-                .iter()
-                .map(|id| app.buffer(*id).unwrap().media.clone().unwrap())
-                .collect()
-        });
+        let (_, views) = restore(&app, &mut vcx, state);
         let held: Vec<bool> = views
             .iter()
             .map(|v| v.read_with(&vcx, |v, _| v.held_bytes().is_some()))

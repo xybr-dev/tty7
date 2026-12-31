@@ -64,6 +64,16 @@ impl Fingerprint {
         Self::of_chunks(text.len(), std::iter::once(text))
     }
 
+    fn of_bytes(bytes: &[u8]) -> Self {
+        use std::hash::Hasher as _;
+        let mut hasher = std::hash::DefaultHasher::new();
+        hasher.write(bytes);
+        Self {
+            len: bytes.len(),
+            hash: hasher.finish(),
+        }
+    }
+
     fn of_chunks<'a>(len: usize, chunks: impl Iterator<Item = &'a str>) -> Self {
         use std::hash::Hasher as _;
         // SipHash buffers its input, so the same bytes hash the same however
@@ -687,20 +697,17 @@ fn load_file(
         ))
     })?;
     let bytes = match media::read_file(&path, bytes, decode) {
-        Ok(media) => {
+        media::Sniffed::Media(media) => {
             return Ok(Loaded {
                 path,
                 mtime: meta.mtime,
                 content: Content::Media(media),
             });
         }
-        Err(bytes) => bytes,
+        // Not text to edit, even where its bytes would pass for it.
+        media::Sniffed::UnreadablePdf => return Err(EditorOpenError::NotText(path)),
+        media::Sniffed::Other(bytes) => bytes,
     };
-    // A damaged or locked PDF is not text to edit, even where its bytes would
-    // pass for it.
-    if bytes.starts_with(b"%PDF-") {
-        return Err(EditorOpenError::NotText(path));
-    }
     let Some(decoded) = editor_text::decode(&bytes) else {
         return Err(EditorOpenError::NotText(path));
     };
@@ -2252,6 +2259,11 @@ impl Tty7App {
     }
 
     pub(crate) fn editor_go_to_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A PDF has pages where a file has lines, under the same command.
+        if self.code_panel_visible() && self.active_media().is_some() {
+            self.editor_go_to_page(window, cx);
+            return;
+        }
         if !self.editor_can_dispatch() {
             return;
         }
@@ -2265,6 +2277,14 @@ impl Tty7App {
     }
 
     fn editor_go_to_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A picture has no pages, nor has a PDF still loading.
+        if self
+            .active_media()
+            .and_then(|v| v.read(cx).page_position())
+            .is_none()
+        {
+            return;
+        }
         self.editor_open_bar(BarKind::GoToPage, String::new(), window, cx);
     }
 

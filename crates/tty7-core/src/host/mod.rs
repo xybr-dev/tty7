@@ -291,6 +291,11 @@ pub trait Host: Send + Sync + 'static {
 
     fn read_file(&self, p: &Path, max_bytes: u64) -> io::Result<Vec<u8>>;
 
+    /// Read at most `len` bytes without loading the rest (local video playback).
+    fn read_range(&self, _path: &Path, _start: u64, _len: usize) -> io::Result<Vec<u8>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     fn canonicalize(&self, p: &Path) -> io::Result<PathBuf>;
 
     fn search(

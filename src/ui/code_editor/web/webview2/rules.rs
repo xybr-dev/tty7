@@ -14,13 +14,19 @@ use super::super::address::Navigation;
 /// `http://tty7page.<host>`.
 pub(super) const SCHEME: &str = "tty7page";
 
+#[path = "rules/video.rs"]
+mod video;
+pub(crate) use video::video_site;
+
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
 
 /// One page's files and its address.
 #[derive(Clone, Debug)]
 pub(crate) struct Site {
-    /// Canonical; nothing outside it is served.
+    /// Canonical project root, or the exact file for a video.
     root: PathBuf,
+    /// A player serves one file only, never the folder around it.
+    video: Option<&'static str>,
     /// Named after the root, so pages of different folders do not share
     /// storage. Ends in `.localhost`, which no network resolves elsewhere.
     host: String,
@@ -56,6 +62,7 @@ fn site(root: PathBuf, file: &Path) -> Site {
     }
     Site {
         root,
+        video: None,
         host: name,
         origin,
         url,
@@ -192,6 +199,9 @@ pub(super) fn respond(host: &dyn Host, site: &Site, request: &Request<Vec<u8>>) 
             .is_some_and(|origin| origin.as_bytes() != site.origin.as_bytes());
     if foreign {
         return refuse(403);
+    }
+    if let Some(kind) = site.video {
+        return video::respond_video(host, site, kind, request);
     }
     let Some(file) = resolve(host, &site.root, uri.path()) else {
         return refuse(404);

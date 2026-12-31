@@ -269,3 +269,61 @@ fn a_page_is_still_its_file_at_any_place_in_it_but_not_after_a_link() {
         assert!(!same_file(other, file), "{other}");
     }
 }
+
+#[test]
+fn the_private_video_player_can_only_serve_its_own_clip() {
+    let p = project();
+    let file = p.root.join("a & b.mp4");
+    fs::write(&file, b"abcdefgh").unwrap();
+    let site = video_site(&*p.host, &file, "video/mp4").unwrap();
+    assert_ne!(site.origin, p.site().origin);
+    let get = |method: &str, path: &str, range: Option<&str>, origin: &str| {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(format!("{SCHEME}://{}{path}", site.host))
+            .header("Origin", origin);
+        if let Some(r) = range {
+            request = request.header("Range", r);
+        }
+        respond(&*p.host, &site, &request.body(Vec::new()).unwrap())
+    };
+    let player = get("GET", "/", None, &site.origin);
+    let html = std::str::from_utf8(player.body()).unwrap();
+    assert!(html.contains("<video controls"));
+    assert!(!html.contains("autoplay") && !html.contains("a & b"));
+    assert_eq!(get("GET", "/index.html", None, &site.origin).status(), 404);
+    assert_eq!(get("GET", "/clip", None, &p.site().origin).status(), 403);
+    assert_eq!(get("POST", "/clip", None, &site.origin).status(), 405);
+    let head = get("HEAD", "/clip", None, &site.origin);
+    assert!(head.body().is_empty());
+    assert_eq!(head.headers()["content-length"], "8");
+    let seek = get("GET", "/clip", Some("bytes=3-5"), &site.origin);
+    assert_eq!(seek.status(), 206);
+    assert_eq!(seek.body().as_ref(), b"def");
+    assert_eq!(seek.headers()["content-range"], "bytes 3-5/8");
+    assert_eq!(seek.headers()["content-length"], "3");
+    assert_eq!(seek.headers()["accept-ranges"], "bytes");
+    assert_eq!(seek.headers()["content-type"], "video/mp4");
+    let past = get("GET", "/clip", Some("bytes=8-"), &site.origin);
+    assert_eq!(past.status(), 416);
+    assert_eq!(past.headers()["content-range"], "bytes */8");
+
+    // A movie beyond the normal page resource limit never becomes one response.
+    fs::File::create(&file)
+        .unwrap()
+        .set_len(MAX_BYTES + 1)
+        .unwrap();
+    assert_eq!(get("GET", "/clip", None, &site.origin).status(), 413);
+    let tail = get("GET", "/clip", Some("bytes=-1"), &site.origin);
+    assert_eq!(tail.status(), 206);
+    assert_eq!(tail.body().as_ref(), &[0]);
+    let start = get("GET", "/clip", Some("bytes=0-"), &site.origin);
+    assert_eq!(start.status(), 206);
+    assert_eq!(start.body().len(), 2 * 1024 * 1024);
+    let next = get("GET", "/clip", Some("bytes=2097152-"), &site.origin);
+    assert_eq!(next.status(), 206);
+    assert_eq!(
+        next.headers()["content-range"],
+        "bytes 2097152-4194303/134217729"
+    );
+}

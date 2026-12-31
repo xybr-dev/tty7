@@ -35,7 +35,7 @@ use wry::{WebViewBuilder, WebViewBuilderExtWindows as _, WebViewExtWindows as _}
 
 use super::address::{self, Navigation, PageCommand};
 use super::{BufferId, Event, Show};
-pub(super) use rules::{Site, locate};
+pub(super) use rules::{Site, locate, video_site};
 
 /// Without DirectComposition, GPUI's surface does not let a child window show
 /// through it. Read the way GPUI reads it.

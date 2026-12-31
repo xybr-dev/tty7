@@ -141,6 +141,8 @@ pub(crate) struct OpenFile {
     /// Set for a web page: there is no file, `path` is empty and `input` is
     /// never drawn (see `web`).
     web: Option<web::WebTab>,
+    /// A read-only file played by the page surface. Only its MIME type is kept.
+    video: Option<&'static str>,
     /// The rendered Markdown, made the first time the file is previewed and
     /// kept while it is open. Holding it here, rather than handing the text to
     /// a fresh `TextView` on every frame, is what keeps a long file usable:
@@ -168,7 +170,7 @@ impl OpenFile {
 
     /// Whether `input` is the file's text, to be edited and saved.
     fn has_text(&self) -> bool {
-        self.media.is_none() && self.web.is_none()
+        self.media.is_none() && self.web.is_none() && self.video.is_none()
     }
 
     fn label(&self) -> SharedString {
@@ -207,14 +209,14 @@ impl OpenFile {
     }
 
     fn language(&self) -> &'static str {
-        if !self.is_file() || self.media.is_some() {
+        if !self.is_file() || !self.has_text() {
             return "text";
         }
         language_for_path(&self.path)
     }
 
     fn local(&self) -> Option<LocalFile> {
-        let text = self.is_file() && self.media.is_none();
+        let text = self.is_file() && self.has_text();
         (text && self.host.id().is_local()).then(|| LocalFile {
             id: self.id(),
             input: self.input.clone(),
@@ -678,6 +680,7 @@ enum Content {
         config: EditorConfig,
     },
     Media(media::Opened),
+    Video(&'static str),
 }
 
 /// Reads, sizes, decodes and configures a file, on the host's own thread. A
@@ -695,8 +698,13 @@ fn load_file(
             &[("path", &path.display().to_string()), ("e", &e.to_string())],
         ))
     })?;
-    // Only a name that promises a picture or a PDF is worth reading past the
-    // text limit: the host has no way to read just the start of a file.
+    if let Some(kind) = web::video_type(h, &path, meta.len) {
+        return Ok(Loaded {
+            path,
+            mtime: meta.mtime,
+            content: Content::Video(kind),
+        });
+    }
     let limit = media::read_limit(&path).unwrap_or(MAX_FILE_BYTES);
     let too_large = || {
         EditorOpenError::Message(t_fmt(
@@ -1248,7 +1256,7 @@ impl Tty7App {
         let Some(file) = self.buffer_mut(id) else {
             return;
         };
-        if file.media.is_some() {
+        if !file.has_text() {
             return;
         }
         // A line to land on is a place in the source. A Markdown file that
@@ -1443,17 +1451,25 @@ impl Tty7App {
             return id;
         }
         let language = language_for_path(&loaded.path);
-        let (text, format, config, media) = match loaded.content {
+        let (text, format, config, media, video) = match loaded.content {
             Content::Text {
                 text,
                 format,
                 config,
-            } => (text, format, config, None),
+            } => (text, format, config, None, None),
+            Content::Video(kind) => (
+                String::new(),
+                TextFormat::default(),
+                EditorConfig::default(),
+                None,
+                Some(kind),
+            ),
             Content::Media(media) => (
                 String::new(),
                 TextFormat::default(),
                 EditorConfig::default(),
                 Some(media),
+                None,
             ),
         };
         let indent = config.indent(editor_text::detect_indent(&text, language));
@@ -1469,6 +1485,9 @@ impl Tty7App {
             window,
             cx,
         );
+        if let Some(f) = self.buffer_mut(id) {
+            f.video = video;
+        }
         let is_media = media.is_some();
         if let Some(media) = media {
             self.editor_attach_media(id, media, window, cx);
@@ -1560,6 +1579,7 @@ impl Tty7App {
             preview,
             wrap,
             media: None,
+            video: None,
             web: None,
             preview_doc: None,
             gutter: git_gutter,
@@ -2582,6 +2602,9 @@ impl Tty7App {
                 )
                 .separator();
         }
+        if f.video.is_some() {
+            return this.editor_file_menu_items(menu, id, app, cx);
+        }
         // Of the rest, only the file's own rows mean anything for a picture.
         if let Some(view) = &f.media {
             let menu = if view.read(cx).is_audio() {
@@ -3099,6 +3122,13 @@ impl Tty7App {
                 f.abandon_reads(cx);
                 cx.notify();
             }
+            ExternalChange::Reload if f.video.is_some() => {
+                if let Observed::Present(mtime) = observed {
+                    f.disk_mtime = mtime;
+                    f.conflict = None;
+                    cx.notify();
+                }
+            }
             ExternalChange::Reload => self.editor_reload_from_disk(id, window, cx),
         }
     }
@@ -3113,6 +3143,10 @@ impl Tty7App {
             return;
         };
         if !f.is_file() {
+            return;
+        }
+        if f.video.is_some() {
+            self.editor.web.reload(id);
             return;
         }
         if f.media.is_some() {
@@ -4284,7 +4318,7 @@ impl Tty7App {
                 .into_any_element(),
             DiskConflict::Deleted => {
                 // A picture has nothing to save it back from.
-                let savable = self.buffer(id).is_some_and(|f| f.media.is_none());
+                let savable = self.buffer(id).is_some_and(|f| f.has_text());
                 row.child(message(L10nKey::EditorFileDeletedOnDisk))
                     .child(dialog::button(
                         "editor-deleted-close",

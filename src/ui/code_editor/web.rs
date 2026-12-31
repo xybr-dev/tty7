@@ -1,4 +1,4 @@
-//! HTML files shown as pages and web tabs, in a WebView2 child of the window
+//! HTML files, local videos and web tabs, in a WebView2 child of the window
 //! (`webview2`; a stand-in that offers nothing everywhere else).
 //!
 //! GPUI's DirectComposition surface is topmost: it covers child windows. So a
@@ -10,7 +10,7 @@
 //! the child window still takes the mouse under anything drawn over it, so it
 //! is disabled while something is (`Tty7App::page_input_blocked`).
 //!
-//! The buffer stays an ordinary text buffer. Nothing here writes a file. A web
+//! HTML stays an ordinary text buffer. Video is read-only. A web
 //! tab is a buffer with no file and an empty, undrawn text (`WebTab`).
 
 pub(crate) mod address;
@@ -43,6 +43,36 @@ use crate::ui::i18n::{L10nKey, t, t_fmt};
 
 /// Where the pages on screen are, as of this frame's prepaint.
 pub(crate) type Gaps = Rc<RefCell<Vec<Bounds<Pixels>>>>;
+
+/// A name alone is not enough: keep text files with misleading names editable.
+pub(super) fn video_type(
+    host: &dyn tty7_core::host::Host,
+    path: &Path,
+    size: u64,
+) -> Option<&'static str> {
+    if !host.id().is_local() || !available() {
+        return None;
+    }
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "mp4" | "m4v" | "mov" => {
+            let head = host.read_range(path, 0, 16).ok()?;
+            if head.get(4..8)? != b"ftyp" {
+                return None;
+            }
+            let (len, min) = match u32::from_be_bytes(head[..4].try_into().ok()?) {
+                1 => (u64::from_be_bytes(head.get(8..16)?.try_into().ok()?), 24),
+                n => (u64::from(n), 16),
+            };
+            (len >= min && len <= size && len % 4 == 0).then_some("video/mp4")
+        }
+        "webm" => {
+            let head = host.read_range(path, 0, 4).ok()?;
+            (head == [0x1a, 0x45, 0xdf, 0xa3]).then_some("video/webm")
+        }
+        _ => None,
+    }
+}
 
 fn is_html(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
@@ -308,12 +338,12 @@ pub(crate) fn bg_around_pages<E: Styled + ParentElement>(
 
 impl OpenFile {
     pub(super) fn offers_page(&self) -> bool {
-        self.is_file() && self.media.is_none() && page_offered(self.host.id(), &self.path)
+        self.is_file() && self.has_text() && page_offered(self.host.id(), &self.path)
     }
 
     /// Whether a page is what the pane shows: a web tab, or a file previewed.
     pub(super) fn is_page(&self) -> bool {
-        self.web.is_some() || (self.preview && self.offers_page())
+        self.web.is_some() || self.video.is_some() || (self.preview && self.offers_page())
     }
 }
 
@@ -419,6 +449,8 @@ impl Tty7App {
                 .into_any_element()
             }
             Some(State::Failed(why)) => {
+                let video = f.video.is_some();
+                let host = f.host.id();
                 let path = f.path.clone();
                 let url = f.web.as_ref().map(|w| address::without_userinfo(&w.url));
                 pane.child(
@@ -436,9 +468,16 @@ impl Tty7App {
                         )))
                         .child(
                             Button::new(("editor-page-browser", slot))
-                                .label(t(L10nKey::PanelOpenInBrowser))
-                                .on_click(cx.listener(move |_, _, window, cx| match &url {
+                                .label(t(if video {
+                                    L10nKey::AppMenuOpenLinkWithDefaultApp
+                                } else {
+                                    L10nKey::PanelOpenInBrowser
+                                }))
+                                .on_click(cx.listener(move |app, _, window, cx| match &url {
                                     Some(url) => cx.open_url(url),
+                                    None if video => {
+                                        app.open_outside_the_editor(host, &path, window, cx)
+                                    }
                                     None => Self::open_with(&path, open_in_browser, window, cx),
                                 })),
                         ),
@@ -475,9 +514,9 @@ impl Tty7App {
                 page.seen = seen;
                 continue;
             }
-            let Some((host, path, url)) = self.buffer(id).filter(|f| f.is_page()).map(|f| {
+            let Some((host, path, url, video)) = self.buffer(id).filter(|f| f.is_page()).map(|f| {
                 let url = f.web.as_ref().map(|w| w.url.clone());
-                (f.host.clone(), f.path.clone(), url)
+                (f.host.clone(), f.path.clone(), url, f.video)
             }) else {
                 continue;
             };
@@ -507,8 +546,13 @@ impl Tty7App {
                         None => {
                             let site = {
                                 let host = host.clone();
-                                cx.background_spawn(async move { platform::locate(&*host, &path) })
-                                    .await?
+                                cx.background_spawn(async move {
+                                    match video {
+                                        Some(kind) => platform::video_site(&*host, &path, kind),
+                                        None => platform::locate(&*host, &path),
+                                    }
+                                })
+                                .await?
                             };
                             Show::File { host, site }
                         }

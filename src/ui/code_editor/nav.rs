@@ -473,7 +473,20 @@ impl Tty7App {
             return Some(provided.clone());
         }
         let f = self.buffer(id)?;
-        let (language, tree, text) = match f.input.read(cx).syntax_tree() {
+        let mut parsed = f.input.read(cx).syntax_tree();
+        // A parse that ran out of time leaves the tree from before the change
+        // beside the text from after it, until the background one is done.
+        if parsed
+            .as_ref()
+            .is_some_and(|(_, tree, _)| tree.root_node().has_changes())
+        {
+            if !fresh {
+                let last = self.editor.nav.outlines.get(&id);
+                return last.map(|cache| cache.outline.clone());
+            }
+            parsed = None;
+        }
+        let (language, tree, text) = match parsed {
             Some((language, tree, text)) => (language.to_string(), Some(tree), text),
             // Not parsed yet — a buffer that has never been drawn. Only worth
             // a parse of our own when someone is waiting on the answer.
@@ -1289,6 +1302,26 @@ pub(super) mod gpui_tests {
                 "looking is not jumping"
             );
         });
+    }
+
+    /// The input gives its first parse a couple of milliseconds, and until the
+    /// rest is done in the background holds the new text with the old tree.
+    #[gpui::test]
+    fn an_outline_asked_for_before_a_long_file_is_parsed_is_whole(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        let id = open_rs(&app, &mut vcx, "/nav-test/a.rs");
+        app.update_in(&mut vcx, |app, window, cx| {
+            let input = app.buffer(id).unwrap().input.clone();
+            input.update(cx, |s, cx| s.set_value(source().repeat(400), window, cx));
+        });
+        let count = |vcx: &mut VisualTestContext| {
+            app.update(vcx, |app, cx| {
+                app.editor_outline(id, true, cx).unwrap().symbols.len()
+            })
+        };
+        assert_eq!(count(&mut vcx), 1200, "while it is being parsed");
+        vcx.run_until_parked();
+        assert_eq!(count(&mut vcx), 1200, "once it has been");
     }
 
     #[gpui::test]

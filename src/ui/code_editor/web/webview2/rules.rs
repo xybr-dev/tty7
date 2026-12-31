@@ -14,6 +14,7 @@ use super::super::address::Navigation;
 /// `http://tty7page.<host>`.
 pub(super) const SCHEME: &str = "tty7page";
 
+#[path = "rules/video.rs"]
 mod video;
 pub(crate) use video::video_site;
 

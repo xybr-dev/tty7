@@ -9697,7 +9697,7 @@ impl Tty7App {
             || self.switcher.is_some()
             || (self.settings.is_some() && self.settings_window.is_none())
             || self.worktree_prompt.is_some()
-            || self.ssh_prompt_up()
+            || self.ssh_prompt_up(window, cx)
             || window.has_active_dialog(cx)
             || window.has_active_sheet(cx)
             || !window.notifications(cx).is_empty()

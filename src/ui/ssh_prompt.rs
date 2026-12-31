@@ -686,9 +686,18 @@ impl Tty7App {
         }
     }
 
-    /// Whether there is anything to ask, or to say, about an ssh login.
-    pub(crate) fn ssh_prompt_up(&self) -> bool {
-        self.ssh_prompt.model.is_some() || !self.ssh_prompt.banners.is_empty()
+    /// Whether the card about an ssh login is over the window: there is
+    /// something to ask or to say, about the pane in front.
+    pub(crate) fn ssh_prompt_up(&self, window: &Window, cx: &App) -> bool {
+        if self.ssh_prompt.model.is_none() && self.ssh_prompt.banners.is_empty() {
+            return false;
+        }
+        let focused_pane_id = self
+            .tabs
+            .get(self.active)
+            .and_then(|t| t.pane.focused_or_first(window, cx))
+            .map(|p| p.read(cx).pane_id);
+        self.ssh_prompt.pane_id.is_none() || focused_pane_id == self.ssh_prompt.pane_id
     }
 
     pub(crate) fn render_ssh_prompt_overlay(
@@ -696,18 +705,9 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if !self.ssh_prompt_up() {
+        if !self.ssh_prompt_up(window, cx) {
             return None;
         }
-        let focused_pane_id = self
-            .tabs
-            .get(self.active)
-            .and_then(|t| t.pane.focused_or_first(window, cx))
-            .map(|p| p.read(cx).pane_id);
-        if self.ssh_prompt.pane_id.is_some() && focused_pane_id != self.ssh_prompt.pane_id {
-            return None;
-        }
-
         let mut stack = v_flex().gap(px(8.)).items_center();
 
         for (ix, banner) in self.ssh_prompt.banners.iter().enumerate() {

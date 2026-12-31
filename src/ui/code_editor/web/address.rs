@@ -9,6 +9,7 @@ const MAX_URL: usize = 8 * 1024;
 const MAX_TITLE: usize = 80;
 
 /// What becomes of a navigation a page asks for.
+#[cfg(any(windows, test))]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Navigation {
     /// It goes ahead in the page.
@@ -47,6 +48,7 @@ fn own_pages(url: &Url) -> bool {
 }
 
 /// Where a web tab's page may go by itself or by a click in it.
+#[cfg(any(windows, test))]
 pub(crate) fn navigation(url: &str, clicked: bool) -> Navigation {
     if url == "about:blank" {
         return Navigation::Stay;
@@ -62,6 +64,7 @@ pub(crate) fn navigation(url: &str, clicked: bool) -> Navigation {
 }
 
 /// What becomes of a window a page asks for: `Stay` is a new web tab.
+#[cfg(any(windows, test))]
 pub(crate) fn popup(url: &str, clicked: bool) -> Navigation {
     match clicked {
         true => navigation(url, true),

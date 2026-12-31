@@ -113,7 +113,8 @@ impl WebTab {
 }
 
 /// What a page is made to show.
-pub(super) enum Show {
+#[cfg_attr(not(windows), allow(dead_code))]
+enum Show {
     File {
         host: SharedHost,
         site: platform::Site,

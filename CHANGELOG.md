@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Audio plays in the built-in editor** — on Windows and macOS, MP3, WAV,
+  FLAC, Ogg Vorbis, M4A and AAC files open in an editor tab with play/pause, a
+  seek bar and volume, including files on a remote machine or over SFTP.
+  Nothing starts by itself; once you press play it carries on while you work in
+  other files and terminals, and the file strip marks what is playing. On Linux
+  audio still goes to the desktop.
+
 - **PDFs open in the built-in editor** — every page in one scroll, in an
   editor tab instead of being handed to the desktop, including files on a
   remote machine or over SFTP. It fits the panel's width, zooms with

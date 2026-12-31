@@ -212,6 +212,28 @@ extension to be read at all. A damaged or password-protected PDF is handed to
 the desktop instead. There is no text selection, search or links yet. A page
 that takes more than 15 seconds to draw is given up on.
 
+### Audio
+
+On Windows and macOS, MP3, WAV, FLAC, Ogg Vorbis, M4A and AAC files open in the
+same panel, with play/pause, the time, a seek bar and a volume control. They are
+recognised by their content. Ogg Opus and MP4s that have video go to the
+desktop, as all audio does on Linux.
+
+Nothing plays until you press play: not opening a file, restoring a tab or
+reloading. Once playing, it carries on while you switch to other files and
+terminal tabs, and the file strip marks the one that is playing. Closing the
+file stops it, and starting one file pauses any other, in every window.
+
+With the controls focused, <kbd>Space</kbd> plays and pauses, <kbd>←</kbd> and
+<kbd>→</kbd> skip 5 seconds and <kbd>Home</kbd> goes back to the start. The
+volume applies to every file until you quit tty7. If there is no audio device,
+or it goes away or changes (headphones unplugged, say), playback pauses where it
+was; press play to carry on through the current default device.
+
+A file that changes on disk is reloaded, but not while it is playing: the old
+audio plays on and the file is read again when it stops. Files over 128 MB are
+not opened, and past 4 MB a file needs its usual extension to be read at all.
+
 ### Where it opens
 
 The editor docks beside the terminal, taking half the space between the sidebar

@@ -170,6 +170,21 @@ resvg = { version = "0.47", default-features = false }
 # pull. Linux instead uses `ksni` below.
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 tray-icon = "0.25"
+# The editor's audio tabs. Not on Linux, where playing needs ALSA headers to
+# build and its library to run. Symphonia's features are what is decoded; it
+# is pure Rust, as are these codecs.
+rodio = { version = "0.23", default-features = false, features = ["playback"] }
+symphonia = { version = "0.5.5", default-features = false, features = [
+    "aac",
+    "alac",
+    "flac",
+    "isomp4",
+    "mp3",
+    "ogg",
+    "pcm",
+    "vorbis",
+    "wav",
+] }
 
 # The pty-size ioctl in `terminal::generator` is the only libc user left in the
 # GUI (the daemon's own libc calls went to tty7-core), and it is Unix-only — so

@@ -617,25 +617,49 @@ pub(crate) fn background_appearance(cx: &App) -> WindowBackgroundAppearance {
 /// which never changes the appearance — would otherwise recalc the frame
 /// once per mouse-move sample and visibly stutter the drag.
 #[derive(Default)]
-struct AppliedAppearance(std::collections::HashMap<gpui::WindowId, WindowBackgroundAppearance>);
+struct AppliedAppearance {
+    given: std::collections::HashMap<gpui::WindowId, WindowBackgroundAppearance>,
+    /// The windows with an HTML page on screen.
+    pages: std::collections::HashSet<gpui::WindowId>,
+}
 
 impl gpui::Global for AppliedAppearance {}
 
-/// Records `appearance` for `window` and reports whether it differs from
-/// what that window was last given. Entries for closed windows are dropped
-/// first: window ids come from a slotmap and are reused, so a stale entry
-/// could otherwise suppress the very first call for a brand-new window.
-fn take_appearance_change(
-    window: &Window,
-    appearance: WindowBackgroundAppearance,
-    cx: &mut App,
-) -> bool {
+/// Gives `window` its `appearance`, unless that is what it was last given.
+/// Entries for closed windows are dropped first: window ids come from a slotmap
+/// and are reused, so a stale entry could otherwise suppress the very first
+/// call for a brand-new window.
+fn give_appearance(window: &Window, appearance: WindowBackgroundAppearance, cx: &mut App) {
     let id = window.window_handle().window_id();
     let live: std::collections::HashSet<gpui::WindowId> =
         cx.windows().iter().map(|w| w.window_id()).collect();
     let applied = cx.default_global::<AppliedAppearance>();
-    applied.0.retain(|known, _| live.contains(known));
-    applied.0.insert(id, appearance) != Some(appearance)
+    applied.given.retain(|known, _| live.contains(known));
+    applied.pages.retain(|known| live.contains(known));
+    let appearance = match appearance {
+        // gpui clears an opaque window to white, which would fill the gap a
+        // page shows through.
+        WindowBackgroundAppearance::Opaque if applied.pages.contains(&id) => {
+            WindowBackgroundAppearance::Transparent
+        }
+        other => other,
+    };
+    if applied.given.insert(id, appearance) != Some(appearance) {
+        window.set_background_appearance(appearance);
+    }
+}
+
+/// Keeps a window see-through while an HTML page is shown in it.
+pub(crate) fn set_page_on_screen(window: &mut Window, on: bool, cx: &mut App) {
+    let id = window.window_handle().window_id();
+    let pages = &mut cx.default_global::<AppliedAppearance>().pages;
+    let changed = match on {
+        true => pages.insert(id),
+        false => pages.remove(&id),
+    };
+    if changed {
+        give_appearance(window, background_appearance(cx), cx);
+    }
 }
 
 /// The interface face gpui-component started out with, read once before
@@ -691,18 +715,14 @@ pub(crate) fn apply_theme(mut window: Option<&mut Window>, cx: &mut App) {
 
     if let Some(window) = window.as_deref_mut() {
         let appearance = window_appearance(backdrop, blur, fill_opacity);
-        if take_appearance_change(window, appearance, cx) {
-            window.set_background_appearance(appearance);
-        }
+        give_appearance(window, appearance, cx);
         // Opacity, blur and backdrop are app-wide settings, but they are
         // changed from whichever window the settings page is in — its own,
         // now. Hand the same appearance to every other window too. The one
         // being updated refuses a nested update, and was handled above.
         for other in cx.windows() {
             let _ = other.update(cx, |_, window, cx| {
-                if take_appearance_change(window, appearance, cx) {
-                    window.set_background_appearance(appearance);
-                }
+                give_appearance(window, appearance, cx);
             });
         }
     }

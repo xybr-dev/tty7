@@ -1278,6 +1278,7 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
             "{limit} MB を超えています。scp または rsync でダウンロードしてください"
         }
         L10nKey::FileTreeContextOpen => "開く",
+        L10nKey::FileTreeContextOpenAsPage => "ページとして開く",
         L10nKey::FileTreeContextCdHere => "ここで cd",
         L10nKey::FileTreeContextPinAsGroup => "グループとして固定",
         L10nKey::FileTreeContextInsertPath => "ターミナルにパスを挿入",
@@ -1334,6 +1335,8 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::EditorSelections => "（{n} 個の選択範囲）",
         L10nKey::EditorEdit => "編集",
         L10nKey::EditorPreview => "プレビュー",
+        L10nKey::EditorPageFailed => "このページを表示できませんでした: {e}",
+        L10nKey::EditorPageClosed => "ページが動作を停止しました",
         L10nKey::EditorImageFailed => "この画像を読み込めませんでした",
         L10nKey::EditorImageZoomIn => "拡大",
         L10nKey::EditorImageZoomOut => "縮小",

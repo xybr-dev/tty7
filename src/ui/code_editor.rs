@@ -30,6 +30,7 @@ pub(crate) mod outline;
 mod problems;
 mod split;
 mod strip;
+pub(crate) mod web;
 
 pub(crate) use nav::KEY_CONTEXT as NAV_KEY_CONTEXT;
 
@@ -353,6 +354,7 @@ pub(crate) struct EditorPanelState {
     /// the call site because opening is asynchronous: the click is long over
     /// by the time there is a buffer to put a cursor in.
     pending_cursor: Option<(PathBuf, u32, u32)>,
+    web: web::WebPages,
     bar: Option<EditorBar>,
     waiters: Vec<SaveWaiter>,
     unsaved_prompt_open: bool,
@@ -412,6 +414,7 @@ impl EditorPanelState {
             buffers: Vec::new(),
             next_untitled: 1,
             pending_cursor: None,
+            web: web::WebPages::new(window, cx),
             bar: None,
             waiters: Vec::new(),
             unsaved_prompt_open: false,
@@ -1269,6 +1272,18 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.editor_open_as(host, path, false, window, cx);
+    }
+
+    /// `as_page` shows an HTML file as its page once it is open (see `web`).
+    fn editor_open_as(
+        &mut self,
+        host: SharedHost,
+        path: &Path,
+        as_page: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(tab) = self.tabs.get(self.active).map(|t| t.tree_id.get()) else {
             return;
         };
@@ -1276,6 +1291,9 @@ impl Tty7App {
         if let Some(id) = self.buffer_at(host.id(), path) {
             self.editor_show_in_tab(tab, id, true, window, cx);
             self.apply_pending_cursor(id, path, window, cx);
+            if as_page {
+                self.editor_show_page(id, cx);
+            }
             return;
         }
         let p = path.to_path_buf();
@@ -1294,6 +1312,9 @@ impl Tty7App {
                     // named a symlink would otherwise lose the line it asked
                     // for.
                     app.apply_pending_cursor(id, &requested, window, cx);
+                    if as_page {
+                        app.editor_show_page(id, cx);
+                    }
                 }
                 Err(EditorOpenError::NotText(path)) => {
                     app.open_outside_the_editor(host_id, &path, window, cx);
@@ -1541,7 +1562,8 @@ impl Tty7App {
         let Some(f) = self.buffer_mut(id) else {
             return;
         };
-        if !f.preview {
+        // An HTML file's preview is its page, not rendered Markdown.
+        if !f.preview || f.offers_page() {
             return;
         }
         let text = f.input.read(cx).text().to_string();
@@ -1707,9 +1729,10 @@ impl Tty7App {
 
     /// The status bar's Preview / Edit button, and `ToggleDocumentPreview`.
     /// Acts on the active tab's open file, and only when that file is
-    /// Markdown and the code panel is on screen — anything else has no
-    /// rendered form to switch to. The new state is remembered for the next
-    /// Markdown file opened.
+    /// Markdown or can be shown as a page and the code panel is on screen —
+    /// anything else has no rendered form to switch to. For Markdown the new
+    /// state is remembered for the next Markdown file opened; an HTML file
+    /// always opens as source.
     pub(crate) fn toggle_document_preview(&mut self, cx: &mut Context<Self>) {
         if !self.code_panel_visible() {
             return;
@@ -1720,11 +1743,19 @@ impl Tty7App {
         let Some(f) = self.buffer_mut(id) else {
             return;
         };
-        if f.language() != "markdown" {
+        let page = f.offers_page();
+        if f.language() != "markdown" && !page {
             return;
         }
         f.preview = !f.preview;
         let preview = f.preview;
+        if page {
+            if !preview {
+                self.editor.web.remove(id);
+            }
+            cx.notify();
+            return;
+        }
         self.editor_sync_preview(id, cx);
         self.update_config(cx, |cfg| cfg.editor_markdown_preview = preview);
         cx.notify();
@@ -1990,6 +2021,7 @@ impl Tty7App {
                         f.saved_format = format;
                         f.conflict = None;
                         app.editor_note_edit(id, cx);
+                        app.editor.web.reload(id);
                         app.lsp_buffer_saved(id, cx);
                         app.editor_gutter_refetch(id);
                         // A save is a working-tree edit the `.git` watch cannot
@@ -2671,6 +2703,16 @@ impl Tty7App {
                 }
             }));
         }
+        if f.offers_page() && !f.preview {
+            menu = menu.item(
+                PopupMenuItem::new(t(L10nKey::FileTreeContextOpenAsPage)).on_click({
+                    let app = app.clone();
+                    move |_, _window, cx| {
+                        let _ = app.update(cx, |this, cx| this.editor_show_page(id, cx));
+                    }
+                }),
+            );
+        }
         if local {
             menu = menu.item(
                 PopupMenuItem::new(crate::ui::right_panel::reveal_label()).on_click({
@@ -2763,6 +2805,7 @@ impl Tty7App {
             code.forget_everywhere(id);
         }
         self.editor.buffers.retain(|b| b.id() != id);
+        self.editor.web.remove(id);
         self.editor.nav.forget_buffer(id);
         if matches!(
             self.editor.bar.as_ref().map(|b| &b.kind),
@@ -3018,7 +3061,15 @@ impl Tty7App {
         let Some(f) = self.buffer_mut(id) else {
             return;
         };
-        match classify_external_change(f.saving, f.dirty, f.disk_mtime, observed) {
+        let change = classify_external_change(f.saving, f.dirty, f.disk_mtime, observed);
+        // A page shows the file on disk, whatever the buffer makes of it.
+        if matches!(change, ExternalChange::Reload | ExternalChange::Conflict) {
+            self.editor.web.reload(id);
+        }
+        let Some(f) = self.buffer_mut(id) else {
+            return;
+        };
+        match change {
             ExternalChange::Ignore => {}
             ExternalChange::Conflict => {
                 let Observed::Present(mtime) = observed else {
@@ -3455,6 +3506,7 @@ impl Tty7App {
         // means sitting in the same plane as the right panel, which the column
         // wrapper has already painted.
         let shell = v_flex().id("code-panel");
+        let page = self.page_gaps();
         let shell = match chrome {
             DocumentChrome::Fill => shell
                 .absolute()
@@ -3467,8 +3519,16 @@ impl Tty7App {
                 // alpha 1 — the same paint the settings overlay uses. The
                 // theme background image is repainted on top of it, since the
                 // root's copy now sits below this fill.
-                .bg(crate::ui::theme::overlay_background(cx))
-                .children(crate::ui::app::overlay_surface_layers(cx)),
+                .map(|shell| {
+                    let picture = page
+                        .is_none()
+                        .then(|| crate::ui::app::overlay_surface_layers(cx));
+                    let background = crate::ui::theme::overlay_background(cx);
+                    // A picture cannot be cut around the page, so the theme's
+                    // is left out while one is on screen.
+                    web::bg_around_pages(shell, background, page)
+                        .children(picture.into_iter().flatten())
+                }),
             DocumentChrome::Dock | DocumentChrome::DockHoisted => shell.size_full().min_w_0(),
         };
         let shell = self.editor_nav_actions(shell, cx);
@@ -3508,6 +3568,7 @@ impl Tty7App {
     ) -> AnyElement {
         match id.and_then(|id| self.buffer(id)) {
             None => self.render_editor_empty(cx).into_any_element(),
+            Some(f) if f.preview && f.offers_page() => self.render_editor_page(f, slot, cx),
             Some(OpenFile {
                 preview: true,
                 preview_doc: Some(doc),
@@ -3892,7 +3953,7 @@ impl Tty7App {
             }
         });
         let wrap: Option<bool> = active.map(|f| f.wrap);
-        let is_markdown = active.is_some_and(|f| f.language() == "markdown");
+        let has_preview = active.is_some_and(|f| f.language() == "markdown" || f.offers_page());
         let preview = active.is_some_and(|f| f.preview);
         let indent: Option<SharedString> = active.map(|f| {
             let key = if f.indent.hard_tabs {
@@ -3954,7 +4015,7 @@ impl Tty7App {
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_editor_problems(cx)))
                     .child(status)
             }))
-            .when(is_markdown, |this| {
+            .when(has_preview, |this| {
                 let label = if preview {
                     t(L10nKey::EditorEdit)
                 } else {

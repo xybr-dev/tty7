@@ -2613,6 +2613,20 @@ impl Tty7App {
                     }
                 }),
             );
+            if paths_are_local
+                && crate::ui::code_editor::web::page_offered(tty7_core::host::HostId::LOCAL, path)
+            {
+                menu = menu.item(
+                    PopupMenuItem::new(t(L10nKey::FileTreeContextOpenAsPage)).on_click({
+                        let app = app.clone();
+                        let p = p.clone();
+                        move |_, window, cx| {
+                            let _ =
+                                app.update(cx, |this, cx| this.open_page_in_editor(&p, window, cx));
+                        }
+                    }),
+                );
+            }
         }
         if is_dir {
             menu = menu.item(

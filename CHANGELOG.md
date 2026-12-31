@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **HTML files can be shown as pages** — on Windows, **Open as Page** in the
+  file tree and the editor's file menus, or the status bar's Preview button,
+  shows a local HTML file in the editor tab. It reloads when the file is saved
+  or changes on disk. A page reads only the files of its repository (or its own
+  folder), never names that start with a dot, and clicked web links open in your
+  browser. Clicking an HTML file still opens its source.
+
 - **Audio plays in the built-in editor** — on Windows and macOS, MP3, WAV,
   FLAC, Ogg Vorbis, M4A and AAC files open in an editor tab with play/pause, a
   seek bar and volume, including files on a remote machine or over SFTP.

@@ -565,6 +565,7 @@ impl Tty7App {
             OverlayTop::Diff => self.render_diff_overlay(chrome, window, cx),
         }?;
         let (backing, handle) = self.document_resize(body, cx);
+        let page = self.page_gaps();
         Some(
             v_flex()
                 .id("document-column")
@@ -572,7 +573,10 @@ impl Tty7App {
                 .flex_none()
                 .w(px(width))
                 .h_full()
-                .bg(crate::ui::theme::workspace_surface_color(cx))
+                .map(|column| {
+                    let background = crate::ui::theme::workspace_surface_color(cx);
+                    crate::ui::code_editor::web::bg_around_pages(column, background, page)
+                })
                 .border_l(px(DOCUMENT_RULE))
                 .border_color(cx.theme().sidebar_border)
                 .child(backing)

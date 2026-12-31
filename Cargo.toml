@@ -250,6 +250,30 @@ windows = { version = "0.58", features = [
 # be a direct dependency. Same version `windows` 0.58 already pulls in.
 windows-core = "0.58"
 
+# HTML files shown as pages (`ui::code_editor::web`): WebView2 as a child of
+# our own window. `lb-wry` is the wry that gpui-component builds on; the COM
+# bindings are the versions it takes, apart from the 0.58 `windows` above.
+[target.'cfg(windows)'.dependencies.wry]
+package = "lb-wry"
+version = "0.53.3"
+default-features = false
+features = ["os-webview", "protocol"]
+
+[target.'cfg(windows)'.dependencies.webview2-com]
+version = "0.38"
+
+[target.'cfg(windows)'.dependencies.windows061]
+package = "windows"
+version = "0.61"
+features = [
+    "Win32_Foundation",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[target.'cfg(windows)'.dependencies.raw-window-handle]
+version = "0.6"
+
 # Embeds `assets/favicon.ico` into the `.exe` so Windows shows the tty7 logo in
 # the taskbar / window / Explorer (macOS gets its icon from the `.app` bundle via
 # bundle.sh instead). Only needed at build time on Windows — see build.rs.

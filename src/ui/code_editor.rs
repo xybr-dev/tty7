@@ -1411,10 +1411,14 @@ impl Tty7App {
             window,
             cx,
         );
+        let is_media = media.is_some();
         if let Some(media) = media {
             self.editor_attach_media(id, media, cx);
         }
         self.editor_show_in_tab(tab, id, front, window, cx);
+        if is_media {
+            self.editor_media_opened(window, cx);
+        }
         self.editor_rebuild_watcher(cx);
         id
     }

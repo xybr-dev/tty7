@@ -110,7 +110,18 @@ pub(super) fn has_image_extension(path: &Path) -> bool {
 /// The picture in `bytes`, or `None` for anything else: not an image, a
 /// damaged one, or one too large to hold. Without `decode` only the header is
 /// looked at. Runs on the host's thread.
+///
+/// A decoder that panics on a file is one more that cannot be shown. Let past
+/// here, it would take the read's answer with it, and the picture would say it
+/// is loading for good.
 pub(super) fn read(bytes: &[u8], decode: bool) -> Option<Opened> {
+    std::panic::catch_unwind(|| read_unguarded(bytes, decode)).unwrap_or_else(|_| {
+        log::warn!("editor: an image decoder panicked");
+        None
+    })
+}
+
+fn read_unguarded(bytes: &[u8], decode: bool) -> Option<Opened> {
     if decode {
         let (info, picture) =
             decode_picture(bytes, MAX_PIXELS, MAX_TEXTURE_SIDE, MAX_ANIMATION_BYTES)?;
@@ -742,6 +753,15 @@ impl Tty7App {
         }
     }
 
+    /// A picture has just been opened, decoded, in some tab — perhaps one left
+    /// while it was loading, where nothing on screen changes to have it counted.
+    pub(super) fn editor_media_opened(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // What is on screen is brought up to date first, or a picture opened in
+        // front would pass for a hidden one.
+        self.editor_media_sync(window, cx);
+        enforce_budget(window, cx);
+    }
+
     /// The active buffer's media, when it is one.
     pub(super) fn active_media(&self) -> Option<Entity<MediaView>> {
         self.active_buffer()?.media.clone()
@@ -750,7 +770,7 @@ impl Tty7App {
     /// Once per frame: notes what this window has on screen, loads what of it
     /// is not loaded, and lets go of what no longer fits the budget.
     pub(super) fn editor_media_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let shown: Vec<(BufferId, Entity<MediaView>)> = self
+        let mut shown: Vec<(BufferId, Entity<MediaView>)> = self
             .tab_code()
             .filter(|c| c.visible)
             .into_iter()
@@ -758,6 +778,8 @@ impl Tty7App {
             .flatten()
             .filter_map(|id| Some((id, self.buffer(id)?.media.clone()?)))
             .collect();
+        // Both sides of a split may show the one picture.
+        shown.dedup_by_key(|(id, _)| *id);
         let ids: Vec<EntityId> = shown.iter().map(|(_, v)| v.entity_id()).collect();
         let app = cx.entity().downgrade();
         let cache = cx.default_global::<PictureCache>();
@@ -1529,5 +1551,23 @@ mod gpui_tests {
         show(1, &mut vcx);
         assert_eq!(held(&mut vcx), [false, true, true]);
         assert_eq!(views[1].read_with(&vcx, |v, _| v.readout().2), "125%");
+    }
+
+    #[gpui::test]
+    fn a_picture_opened_into_a_tab_left_behind_still_counts(cx: &mut TestAppContext) {
+        let (_dir, file) = fixture("late.png", &png(8));
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 2);
+        crate::ui::i18n::set_locale("en");
+        vcx.update(|_, cx| cx.default_global::<PictureCache>().budget = 0);
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.open_file_in_editor(&file, window, cx);
+            // Left before the read lands.
+            app.active = 1 - app.active;
+        });
+        wait(&mut vcx, |vcx| {
+            app.read_with(vcx, |app, _| !app.editor.buffers.is_empty())
+        });
+        let view = app.read_with(&vcx, |app, _| app.editor.buffers[0].media.clone().unwrap());
+        assert!(!loaded(&view, &mut vcx), "nobody is looking at it");
     }
 }

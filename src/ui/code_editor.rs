@@ -3388,6 +3388,13 @@ impl Tty7App {
                 let Some(tab_ix) = app.tab_index_of(tab_id) else {
                     return;
                 };
+                // A web-only session never went through editor_install,
+                // which normally creates the tab's editor.
+                if !state.web.is_empty() && !restored.is_empty() {
+                    app.tabs[tab_ix]
+                        .code
+                        .get_or_insert_with(|| Box::new(TabCode::new()));
+                }
                 let Some(code) = app.tabs[tab_ix].code.as_deref_mut() else {
                     return;
                 };

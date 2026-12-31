@@ -1268,6 +1268,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::EditorSelections => "({n} selections)",
         L10nKey::EditorEdit => "Edit",
         L10nKey::EditorPreview => "Preview",
+        L10nKey::EditorImageFailed => "This picture couldn't be loaded",
         L10nKey::EditorImageZoomIn => "Zoom In",
         L10nKey::EditorImageZoomOut => "Zoom Out",
         L10nKey::EditorImageFit => "Fit",

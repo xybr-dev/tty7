@@ -1381,6 +1381,7 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::EditorSelections => "(выделений: {n})",
         L10nKey::EditorEdit => "Редактирование",
         L10nKey::EditorPreview => "Просмотр",
+        L10nKey::EditorImageFailed => "Не удалось загрузить изображение",
         L10nKey::EditorImageZoomIn => "Увеличить",
         L10nKey::EditorImageZoomOut => "Уменьшить",
         L10nKey::EditorImageFit => "По размеру окна",

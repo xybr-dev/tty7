@@ -1334,6 +1334,7 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::EditorSelections => "（{n} 個の選択範囲）",
         L10nKey::EditorEdit => "編集",
         L10nKey::EditorPreview => "プレビュー",
+        L10nKey::EditorImageFailed => "この画像を読み込めませんでした",
         L10nKey::EditorImageZoomIn => "拡大",
         L10nKey::EditorImageZoomOut => "縮小",
         L10nKey::EditorImageFit => "全体表示",

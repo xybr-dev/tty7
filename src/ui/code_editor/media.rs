@@ -4,24 +4,28 @@
 //! restores and watches like one — with [`OpenFile::media`] set and an empty
 //! input nobody sees. There is no text behind it, so nothing may ever write it
 //! back: see [`SaveBytes`].
+//!
+//! Pixels are held only for pictures on screen and a few recently shown ones
+//! (see [`PictureCache`]); the rest are decoded again when next drawn.
 
 use std::io::Cursor;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use gpui::prelude::*;
 use gpui::{
-    App, Bounds, Context, Entity, FocusHandle, MouseButton, Pixels, Point, RenderImage,
-    ScrollDelta, ScrollWheelEvent, SharedString, Size, Window, canvas, div, fill, img, point, px,
-    size,
+    App, Bounds, Context, Entity, EntityId, FocusHandle, Global, MouseButton, Pixels, Point,
+    RenderImage, ScrollDelta, ScrollWheelEvent, SharedString, Size, WeakEntity, Window, canvas,
+    div, fill, img, point, px, size,
 };
+use gpui_component::ActiveTheme as _;
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
-use image::{AnimationDecoder as _, DynamicImage, ImageDecoder as _, ImageFormat};
+use image::metadata::Orientation;
+use image::{AnimationDecoder as _, DynamicImage, ImageDecoder, ImageFormat};
 
-use super::{BufferId, DiskConflict, OpenFile};
+use super::{BufferId, OpenFile};
 use crate::ui::app::Tty7App;
 use crate::ui::editor_text::{self, TextFormat};
-use crate::ui::host_ops::{HostOps, MTime};
 use crate::ui::i18n::{L10nKey, t};
 
 /// The largest picture file read. Its own limit: a photograph is routinely
@@ -36,9 +40,13 @@ const MAX_PIXELS: u64 = 50_000_000;
 /// smallest limit among the GPU backends' usual devices.
 const MAX_TEXTURE_SIDE: u32 = 8192;
 
-/// How much all of an animation's frames may come to. Past it only the first
-/// frame is shown.
+/// How much all of an animation's frames may come to, and how many there may
+/// be. Past either only the first frame is shown.
 const MAX_ANIMATION_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_ANIMATION_FRAMES: usize = 2000;
+
+/// How much decoded picture the app keeps, what is on screen included.
+const CACHE_BYTES: u64 = 256 * 1024 * 1024;
 
 const ZOOM_STEP: f32 = 1.25;
 const MAX_ZOOM: f32 = 32.;
@@ -52,39 +60,36 @@ pub(super) enum Media {
 pub(super) struct Picture {
     /// BGRA, as gpui wants it; more than one frame for an animation.
     frames: Arc<RenderImage>,
-    /// The file's own size, upright — not the texture's, which may be smaller.
-    width: u32,
-    height: u32,
-    file_len: u64,
     /// Whether anything shows through, and so wants a backdrop.
     transparent: bool,
 }
 
-/// Whether a name promises a picture, which is what earns a file the larger
-/// read limit. What it *is* is decided by its content, in [`decode`].
-pub(super) fn has_image_extension(path: &Path) -> bool {
-    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-        matches!(
-            e.to_ascii_lowercase().as_str(),
-            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "tif" | "tiff"
-        )
-    })
+impl Picture {
+    fn decoded_bytes(&self) -> u64 {
+        (0..self.frames.frame_count())
+            .filter_map(|i| self.frames.as_bytes(i))
+            .map(|bytes| bytes.len() as u64)
+            .sum()
+    }
 }
 
-/// The picture in `bytes`, or `None` for anything else: not an image, a
-/// damaged one, or one too large to hold. Runs on the host's thread.
-pub(super) fn decode(bytes: &[u8]) -> Option<Media> {
-    decode_picture(bytes, MAX_PIXELS, MAX_TEXTURE_SIDE, MAX_ANIMATION_BYTES).map(Media::Image)
+/// What a file's header says about it, known without decoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Info {
+    /// The file's own size, upright — not the texture's, which may be smaller.
+    width: u32,
+    height: u32,
+    file_len: u64,
 }
 
-fn decode_picture(
-    bytes: &[u8],
-    max_pixels: u64,
-    max_side: u32,
-    max_animation: u64,
-) -> Option<Picture> {
-    let format = image::guess_format(bytes).ok()?;
-    if !matches!(
+/// A media file as read: what it is, and its content if that was asked for.
+pub(super) struct Opened {
+    info: Info,
+    media: Option<Media>,
+}
+
+fn is_supported(format: ImageFormat) -> bool {
+    matches!(
         format,
         ImageFormat::Png
             | ImageFormat::Jpeg
@@ -93,9 +98,39 @@ fn decode_picture(
             | ImageFormat::Bmp
             | ImageFormat::Ico
             | ImageFormat::Tiff
-    ) {
-        return None;
+    )
+}
+
+/// Whether a name promises a picture, which is what earns a file the larger
+/// read limit. What it *is* is decided by its content, in [`read`].
+pub(super) fn has_image_extension(path: &Path) -> bool {
+    ImageFormat::from_path(path).is_ok_and(is_supported)
+}
+
+/// The picture in `bytes`, or `None` for anything else: not an image, a
+/// damaged one, or one too large to hold. Without `decode` only the header is
+/// looked at. Runs on the host's thread.
+pub(super) fn read(bytes: &[u8], decode: bool) -> Option<Opened> {
+    if decode {
+        let (info, picture) =
+            decode_picture(bytes, MAX_PIXELS, MAX_TEXTURE_SIDE, MAX_ANIMATION_BYTES)?;
+        return Some(Opened {
+            info,
+            media: Some(Media::Image(picture)),
+        });
     }
+    let (.., info) = header(bytes, MAX_PIXELS)?;
+    Some(Opened { info, media: None })
+}
+
+/// The decoder for `bytes`, with what its header says.
+fn header(
+    bytes: &[u8],
+    max_pixels: u64,
+) -> Option<(ImageFormat, impl ImageDecoder + '_, Orientation, Info)> {
+    let format = image::guess_format(bytes)
+        .ok()
+        .filter(|f| is_supported(*f))?;
     let mut decoder = image::ImageReader::with_format(Cursor::new(bytes), format)
         .into_decoder()
         .ok()?;
@@ -104,41 +139,78 @@ fn decode_picture(
     if pixels == 0 || pixels > max_pixels {
         return None;
     }
-    let orientation = decoder
-        .orientation()
-        .unwrap_or(image::metadata::Orientation::NoTransforms);
-
-    let animation = (w <= max_side && h <= max_side)
-        .then(|| decode_animation(bytes, format, pixels * 4, max_animation))
-        .flatten();
-    let (frames, width, height, transparent) = match animation {
-        Some(mut frames) => {
-            let transparent = frames.iter().any(|f| has_alpha(f.buffer()));
-            for frame in &mut frames {
-                swap_red_and_blue(frame.buffer_mut());
-            }
-            (frames, w, h, transparent)
-        }
-        None => {
-            let mut picture = DynamicImage::from_decoder(decoder).ok()?;
-            picture.apply_orientation(orientation);
-            let (width, height) = (picture.width(), picture.height());
-            if width > max_side || height > max_side {
-                picture = picture.thumbnail(max_side, max_side);
-            }
-            let mut rgba = picture.into_rgba8();
-            let transparent = has_alpha(&rgba);
-            swap_red_and_blue(&mut rgba);
-            (vec![image::Frame::new(rgba)], width, height, transparent)
-        }
-    };
-    Some(Picture {
-        frames: Arc::new(RenderImage::new(frames)),
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let quarter_turned = matches!(
+        orientation,
+        Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH
+    );
+    let (width, height) = if quarter_turned { (h, w) } else { (w, h) };
+    let info = Info {
         width,
         height,
         file_len: bytes.len() as u64,
+    };
+    Some((format, decoder, orientation, info))
+}
+
+fn decode_picture(
+    bytes: &[u8],
+    max_pixels: u64,
+    max_side: u32,
+    max_animation: u64,
+) -> Option<(Info, Picture)> {
+    // One at a time: each can be a couple of hundred megabytes while it is at
+    // it, and a restore or a split would otherwise start several together.
+    static DECODING: Mutex<()> = Mutex::new(());
+    let _one = DECODING.lock().unwrap_or_else(PoisonError::into_inner);
+
+    let (format, mut decoder, orientation, info) = header(bytes, max_pixels)?;
+    let frame_bytes = u64::from(info.width) * u64::from(info.height) * 4;
+    if format == ImageFormat::Gif {
+        // A GIF frame may claim to be larger than the picture it is part of,
+        // and is allocated at the size it claims.
+        let mut limits = image::Limits::default();
+        limits.max_alloc = Some(frame_bytes);
+        decoder.set_limits(limits).ok()?;
+    }
+    let animation = (info.width <= max_side && info.height <= max_side)
+        .then(|| decode_animation(bytes, format, frame_bytes, max_animation))
+        .flatten();
+    let frames = match animation {
+        Some(frames) => frames,
+        None => {
+            let still = DynamicImage::from_decoder(decoder).ok()?;
+            vec![image::Frame::new(still.into_rgba8())]
+        }
+    };
+
+    let mut transparent = false;
+    let frames: Vec<image::Frame> = frames
+        .into_iter()
+        .map(|frame| {
+            let delay = frame.delay();
+            let mut picture = DynamicImage::ImageRgba8(frame.into_buffer());
+            picture.apply_orientation(orientation);
+            if picture.width() > max_side || picture.height() > max_side {
+                picture = picture.thumbnail(max_side, max_side);
+            }
+            let mut rgba = picture.into_rgba8();
+            for pixel in rgba.pixels_mut() {
+                transparent |= pixel.0[3] < u8::MAX;
+                // gpui wants BGRA.
+                pixel.0.swap(0, 2);
+            }
+            image::Frame::from_parts(rgba, 0, 0, delay)
+        })
+        .collect();
+    let picture = Picture {
+        frames: Arc::new(RenderImage::new(frames)),
         transparent,
-    })
+    };
+    Some((info, picture))
 }
 
 /// Every frame of an animated GIF or WebP, or `None` to show the file as a
@@ -149,39 +221,46 @@ fn decode_animation(
     frame_bytes: u64,
     max_bytes: u64,
 ) -> Option<Vec<image::Frame>> {
-    let frames = match format {
-        ImageFormat::Gif => image::codecs::gif::GifDecoder::new(Cursor::new(bytes))
-            .ok()?
-            .into_frames(),
+    let mut frames = match format {
+        ImageFormat::Gif => {
+            let mut decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).ok()?;
+            let (width, height) = decoder.dimensions();
+            // This decoder starts with no limits at all. A frame takes up to
+            // three canvases: the one kept between frames, its own, and the
+            // two composed.
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(width);
+            limits.max_image_height = Some(height);
+            limits.max_alloc = Some(frame_bytes * 3);
+            decoder.set_limits(limits).ok()?;
+            decoder.into_frames()
+        }
         ImageFormat::WebP => {
-            let decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)).ok()?;
+            let mut decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)).ok()?;
             if !decoder.has_animation() {
                 return None;
             }
+            decoder.set_limits(image::Limits::default()).ok()?;
             decoder.into_frames()
         }
         _ => return None,
     };
     let mut kept = Vec::new();
-    for frame in frames {
-        // A file cut short keeps the frames it has.
-        let Ok(frame) = frame else { break };
+    loop {
+        // Asked before the next frame is decoded, not after.
         if (kept.len() as u64 + 1) * frame_bytes > max_bytes {
+            return None;
+        }
+        // A file cut short keeps the frames it has.
+        let Some(Ok(frame)) = frames.next() else {
+            break;
+        };
+        if kept.len() == MAX_ANIMATION_FRAMES {
             return None;
         }
         kept.push(frame);
     }
     (kept.len() > 1).then_some(kept)
-}
-
-fn has_alpha(rgba: &image::RgbaImage) -> bool {
-    rgba.pixels().any(|p| p.0[3] < u8::MAX)
-}
-
-fn swap_red_and_blue(rgba: &mut image::RgbaImage) {
-    for pixel in rgba.pixels_mut() {
-        pixel.0.swap(0, 2);
-    }
 }
 
 /// The bytes a buffer may be written to disk as. [`SaveBytes::of`] is the only
@@ -255,13 +334,90 @@ fn place(
     }
 }
 
+/// Which media buffers hold pixels, across every window.
+struct PictureCache {
+    /// Most recently shown first.
+    recent: Vec<WeakEntity<MediaView>>,
+    /// What each window has on screen.
+    on_screen: Vec<(WeakEntity<Tty7App>, Vec<EntityId>)>,
+    budget: u64,
+}
+
+impl Default for PictureCache {
+    fn default() -> Self {
+        Self {
+            recent: Vec::new(),
+            on_screen: Vec::new(),
+            budget: CACHE_BYTES,
+        }
+    }
+}
+
+impl Global for PictureCache {}
+
+/// Which pictures to let go of. `loaded` is most recently shown first, as
+/// decoded size and whether it is on screen. What is on screen stays whatever
+/// it comes to; the others are kept, newest first, while they fit beside it.
+fn over_budget(loaded: &[(u64, bool)], budget: u64) -> Vec<usize> {
+    let mut held: u64 = loaded.iter().filter(|(_, on)| *on).map(|(b, _)| b).sum();
+    let mut full = false;
+    let mut drop = Vec::new();
+    for (ix, &(bytes, on_screen)) in loaded.iter().enumerate() {
+        if on_screen {
+            continue;
+        }
+        full |= held + bytes > budget;
+        if full {
+            drop.push(ix);
+        } else {
+            held += bytes;
+        }
+    }
+    drop
+}
+
+fn enforce_budget(window: &mut Window, cx: &mut App) {
+    let cache = cx.default_global::<PictureCache>();
+    cache.recent.retain(|v| v.upgrade().is_some());
+    cache.on_screen.retain(|(app, _)| app.upgrade().is_some());
+    let budget = cache.budget;
+    let views: Vec<Entity<MediaView>> = cache.recent.iter().filter_map(|v| v.upgrade()).collect();
+    let on_screen: Vec<EntityId> = cache
+        .on_screen
+        .iter()
+        .flat_map(|(_, ids)| ids.iter().copied())
+        .collect();
+    let loaded: Vec<(Entity<MediaView>, u64, bool)> = views
+        .into_iter()
+        .filter_map(|view| {
+            let bytes = view.read(cx).decoded_bytes()?;
+            let shown = on_screen.contains(&view.entity_id());
+            Some((view, bytes, shown))
+        })
+        .collect();
+    let sizes: Vec<(u64, bool)> = loaded.iter().map(|(_, b, on)| (*b, *on)).collect();
+    for ix in over_budget(&sizes, budget) {
+        loaded[ix].0.update(cx, |view, cx| view.unload(window, cx));
+    }
+}
+
+/// Where a media buffer's content has got to.
+enum State {
+    /// Known from its header only; decoded when next drawn.
+    Unloaded,
+    Loading,
+    Loaded(Media),
+    Failed,
+}
+
 /// One of the zoom buttons, as the status bar and the menu both offer them.
 pub(super) type ZoomCommand = fn(&mut MediaView, &mut Context<MediaView>);
 
 /// One media buffer on screen, with where the reader has got to in it. Held by
 /// the buffer, so zoom and pan survive switching away.
 pub(super) struct MediaView {
-    media: Media,
+    info: Info,
+    state: State,
     /// `None` follows the pane: fit.
     zoom: Option<f32>,
     /// How far the picture's centre is from the pane's.
@@ -273,17 +429,19 @@ pub(super) struct MediaView {
 }
 
 impl MediaView {
-    fn new(media: Media, cx: &mut Context<Self>) -> Self {
+    fn new(opened: Opened, cx: &mut Context<Self>) -> Self {
         // The texture lives in each window's atlas until told otherwise, so
         // it goes when the last handle to the buffer does, however that came
         // about.
         cx.on_release(|this: &mut Self, cx| {
-            let Media::Image(picture) = &this.media;
-            cx.drop_image(picture.frames.clone(), None);
+            if let State::Loaded(Media::Image(picture)) = &this.state {
+                cx.drop_image(picture.frames.clone(), None);
+            }
         })
         .detach();
         Self {
-            media,
+            info: opened.info,
+            state: opened.media.map_or(State::Unloaded, State::Loaded),
             zoom: None,
             pan: Point::default(),
             bounds: Bounds::default(),
@@ -292,22 +450,53 @@ impl MediaView {
         }
     }
 
-    /// Takes a newer version of the file, keeping the zoom and pan.
-    fn replace(&mut self, media: Media, window: &mut Window, cx: &mut Context<Self>) {
-        let Media::Image(old) = std::mem::replace(&mut self.media, media);
-        cx.drop_image(old.frames, Some(window));
+    fn decoded_bytes(&self) -> Option<u64> {
+        match &self.state {
+            State::Loaded(Media::Image(picture)) => Some(picture.decoded_bytes()),
+            _ => None,
+        }
+    }
+
+    /// Takes what a read found, keeping the zoom and pan. A read of the
+    /// header alone leaves the content as it was.
+    fn take(&mut self, opened: Opened, window: &mut Window, cx: &mut Context<Self>) {
+        self.info = opened.info;
+        if let Some(media) = opened.media {
+            self.unload(window, cx);
+            self.state = State::Loaded(media);
+        }
         cx.notify();
     }
 
-    fn picture(&self) -> &Picture {
-        let Media::Image(picture) = &self.media;
-        picture
+    /// A read came back with nothing. A picture already up stays up.
+    fn fail(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.state, State::Loading) {
+            self.state = State::Failed;
+            cx.notify();
+        }
+    }
+
+    fn unload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let State::Loaded(Media::Image(picture)) =
+            std::mem::replace(&mut self.state, State::Unloaded)
+        {
+            cx.drop_image(picture.frames, Some(window));
+            cx.notify();
+        }
+    }
+
+    /// Whatever read was on its way is no longer wanted; the next draw asks
+    /// again.
+    pub(super) fn abandon_read(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.state, State::Loading) {
+            self.state = State::Unloaded;
+            cx.notify();
+        }
     }
 
     fn placement(&self) -> Placement {
-        let picture = self.picture();
         place(
-            (picture.width, picture.height),
+            (self.info.width, self.info.height),
             self.bounds.size,
             self.zoom,
             self.pan,
@@ -316,10 +505,9 @@ impl MediaView {
 
     /// What the status bar says: dimensions, file size and zoom.
     pub(super) fn readout(&self) -> (SharedString, SharedString, SharedString) {
-        let picture = self.picture();
         (
-            format!("{} × {}", picture.width, picture.height).into(),
-            crate::ui::remote_connect::human_bytes(picture.file_len).into(),
+            format!("{} × {}", self.info.width, self.info.height).into(),
+            crate::ui::remote_connect::human_bytes(self.info.file_len).into(),
             format!("{}%", (self.placement().scale * 100.).round()).into(),
         )
     }
@@ -328,8 +516,7 @@ impl MediaView {
     /// centre) where it is.
     fn zoom_to(&mut self, scale: f32, anchor: Point<Pixels>, cx: &mut Context<Self>) {
         let now = self.placement();
-        let picture = self.picture();
-        let floor = fit_scale((picture.width, picture.height), self.bounds.size).min(MIN_ZOOM);
+        let floor = fit_scale((self.info.width, self.info.height), self.bounds.size).min(MIN_ZOOM);
         let scale = scale.clamp(floor, MAX_ZOOM);
         let ratio = scale / now.scale;
         self.pan = point(
@@ -422,9 +609,13 @@ impl Render for MediaView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let placement = self.placement();
         self.pan = placement.pan;
-        let picture = self.picture();
-        let frames = picture.frames.clone();
-        let transparent = picture.transparent;
+        let (content, transparent, message) = match &self.state {
+            State::Loaded(Media::Image(picture)) => {
+                (Some(picture.frames.clone()), picture.transparent, None)
+            }
+            State::Failed => (None, false, Some(L10nKey::EditorImageFailed)),
+            State::Unloaded | State::Loading => (None, false, Some(L10nKey::PanelLoading)),
+        };
         let view = cx.entity().downgrade();
         // The pane's size is only known once laid out; a change asks for
         // another frame.
@@ -463,7 +654,7 @@ impl Render for MediaView {
             .size_full()
             .overflow_hidden()
             .child(measure)
-            .child(
+            .children(content.map(|frames| {
                 // The id is what lets gpui keep an animation's place.
                 img(frames)
                     .id("editor-media-image")
@@ -471,8 +662,17 @@ impl Render for MediaView {
                     .left(placement.origin.x)
                     .top(placement.origin.y)
                     .w(placement.size.width)
-                    .h(placement.size.height),
-            )
+                    .h(placement.size.height)
+            }))
+            .children(message.map(|key| {
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t(key))
+            }))
             .on_scroll_wheel(cx.listener(Self::on_scroll))
             .on_mouse_down(
                 MouseButton::Left,
@@ -499,22 +699,44 @@ impl Render for MediaView {
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| this.drag = None),
             )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.drag = None),
+            )
     }
 }
 
+/// The zoom rows of a media buffer's context menu.
+pub(super) fn zoom_menu_items(menu: PopupMenu, view: &Entity<MediaView>) -> PopupMenu {
+    let zoom = |label: L10nKey, apply: ZoomCommand| {
+        let view = view.clone();
+        PopupMenuItem::new(t(label)).on_click(move |_, _, cx| view.update(cx, apply))
+    };
+    menu.item(zoom(L10nKey::EditorImageZoomIn, MediaView::zoom_in))
+        .item(zoom(L10nKey::EditorImageZoomOut, MediaView::zoom_out))
+        .item(zoom(L10nKey::EditorImageFit, MediaView::zoom_fit))
+        .item(zoom(L10nKey::EditorImageActualSize, MediaView::zoom_actual))
+}
+
 impl Tty7App {
-    /// Turns a freshly made, empty buffer into a view of `media`.
+    /// Turns a freshly made, empty buffer into a view of `opened`.
     pub(super) fn editor_attach_media(
         &mut self,
         id: BufferId,
-        media: Media,
+        opened: Opened,
         cx: &mut Context<Self>,
     ) {
-        let view = cx.new(|cx| MediaView::new(media, cx));
+        let view = cx.new(|cx| MediaView::new(opened, cx));
+        cx.default_global::<PictureCache>()
+            .recent
+            .insert(0, view.downgrade());
         // The status bar reads the zoom, so it has to follow it. The input
         // this replaces never changes.
         let observe = cx.observe(&view, |_, _, cx| cx.notify());
         if let Some(f) = self.buffer_mut(id) {
+            // `photo.md` may hold a picture; there is nothing to render as
+            // Markdown.
+            f.preview = false;
             f.media = Some(view);
             f._observe = observe;
         }
@@ -525,95 +747,93 @@ impl Tty7App {
         self.active_buffer()?.media.clone()
     }
 
-    /// [`Self::editor_reload_from_disk`] for a picture.
-    pub(super) fn editor_reload_media(
+    /// Once per frame: notes what this window has on screen, loads what of it
+    /// is not loaded, and lets go of what no longer fits the budget.
+    pub(super) fn editor_media_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let shown: Vec<(BufferId, Entity<MediaView>)> = self
+            .tab_code()
+            .filter(|c| c.visible)
+            .into_iter()
+            .flat_map(|c| [c.active_id(), c.other_active_id()])
+            .flatten()
+            .filter_map(|id| Some((id, self.buffer(id)?.media.clone()?)))
+            .collect();
+        let ids: Vec<EntityId> = shown.iter().map(|(_, v)| v.entity_id()).collect();
+        let app = cx.entity().downgrade();
+        let cache = cx.default_global::<PictureCache>();
+        let before = cache
+            .on_screen
+            .iter()
+            .find(|(a, _)| *a == app)
+            .map(|(_, ids)| ids.clone())
+            .unwrap_or_default();
+        if before != ids {
+            cache.on_screen.retain(|(a, _)| *a != app);
+            cache.on_screen.push((app, ids.clone()));
+            cache
+                .recent
+                .retain(|v| !ids.contains(&v.entity_id()) && v.upgrade().is_some());
+            for (_, view) in shown.iter().rev() {
+                cache.recent.insert(0, view.downgrade());
+            }
+            // Coming back to a picture that would not load is worth a try.
+            for (_, view) in shown
+                .iter()
+                .filter(|(_, v)| !before.contains(&v.entity_id()))
+            {
+                view.update(cx, |view, _| {
+                    if matches!(view.state, State::Failed) {
+                        view.state = State::Unloaded;
+                    }
+                });
+            }
+            enforce_budget(window, cx);
+        }
+        for (id, view) in shown {
+            if matches!(view.read(cx).state, State::Unloaded) {
+                view.update(cx, |view, _| view.state = State::Loading);
+                self.editor_media_read(id, window, cx);
+            }
+        }
+    }
+
+    /// Reads a media file again: its content if that is loaded, wanted or
+    /// last failed, otherwise only its header.
+    pub(super) fn editor_media_read(
         &mut self,
         id: BufferId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(f) = self.buffer_mut(id) else {
+        let Some(view) = self.buffer(id).and_then(|f| f.media.clone()) else {
             return;
         };
-        let target = f.path.clone();
-        let host = f.host.clone();
-        f.reload_seq = f.reload_seq.wrapping_add(1);
-        let seq = f.reload_seq;
-        HostOps::run_in(
-            host,
+        let decode = !matches!(view.read(cx).state, State::Unloaded);
+        self.editor_read_again(
+            id,
             window,
             cx,
-            move |h| {
-                let bytes = h.read_file(&target, MAX_MEDIA_BYTES)?;
-                let media = decode(&bytes).ok_or_else(|| {
+            move |h, path| {
+                let bytes = h.read_file(path, MAX_MEDIA_BYTES)?;
+                self::read(&bytes, decode).ok_or_else(|| {
                     std::io::Error::new(std::io::ErrorKind::InvalidData, "not a readable picture")
-                })?;
-                let mtime = h.stat(&target).ok().and_then(|m| m.mtime);
-                Ok((media, mtime))
+                })
             },
-            move |app, result: std::io::Result<(Media, Option<MTime>)>, window, cx| {
+            move |app, result, window, cx| {
                 let Some(f) = app.buffer_mut(id) else {
                     return;
                 };
-                if f.reload_seq != seq {
-                    return;
-                }
                 match result {
-                    Ok((media, mtime)) => {
+                    Ok((opened, mtime)) => {
                         f.disk_mtime = mtime;
                         f.conflict = None;
-                        if let Some(view) = f.media.clone() {
-                            view.update(cx, |view, cx| view.replace(media, window, cx));
-                        }
+                        view.update(cx, |view, cx| view.take(opened, window, cx));
+                        enforce_budget(window, cx);
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        f.conflict = Some(DiskConflict::Deleted);
-                        f.disk_mtime = None;
-                    }
-                    // Half written, say: the picture on screen stays, and the
-                    // next change event tries again.
-                    Err(e) => log::warn!("editor: reload of {} failed: {e}", f.path.display()),
+                    Err(_) => view.update(cx, |view, cx| view.fail(cx)),
                 }
-                cx.notify();
             },
         );
-    }
-
-    /// Right-click on a picture: what [`Self::editor_body_menu`] offers that
-    /// means something without text.
-    pub(super) fn editor_media_menu(
-        menu: PopupMenu,
-        app: &gpui::WeakEntity<Self>,
-        id: BufferId,
-        cx: &App,
-    ) -> PopupMenu {
-        let Some(this) = app.upgrade() else {
-            return menu;
-        };
-        let this = this.read(cx);
-        let Some(view) = this.buffer(id).and_then(|f| f.media.clone()) else {
-            return menu;
-        };
-        let zoom = |label: L10nKey, apply: ZoomCommand| {
-            let view = view.clone();
-            PopupMenuItem::new(t(label)).on_click(move |_, _, cx| view.update(cx, apply))
-        };
-        let menu = menu
-            .min_w(px(220.))
-            .item(
-                PopupMenuItem::new(t(L10nKey::FileTreeContextAttachAgent)).on_click({
-                    let app = app.clone();
-                    move |_, _window, cx| {
-                        let _ = app.update(cx, |this, cx| this.editor_attach_to_agent(id, cx));
-                    }
-                }),
-            )
-            .separator()
-            .item(zoom(L10nKey::EditorImageZoomIn, MediaView::zoom_in))
-            .item(zoom(L10nKey::EditorImageZoomOut, MediaView::zoom_out))
-            .item(zoom(L10nKey::EditorImageFit, MediaView::zoom_fit))
-            .item(zoom(L10nKey::EditorImageActualSize, MediaView::zoom_actual));
-        this.editor_file_menu_items(menu, id, app, cx)
     }
 }
 
@@ -632,11 +852,63 @@ mod tests {
         DynamicImage::ImageRgb8(RgbImage::from_pixel(width, height, Rgb([200, 10, 30])))
     }
 
-    fn picture(bytes: &[u8]) -> Picture {
-        let Some(Media::Image(picture)) = decode(bytes) else {
-            panic!("not decoded as a picture");
-        };
-        picture
+    fn decode(bytes: &[u8]) -> Option<(Info, Picture)> {
+        decode_picture(bytes, MAX_PIXELS, MAX_TEXTURE_SIDE, MAX_ANIMATION_BYTES)
+    }
+
+    fn picture(bytes: &[u8]) -> (Info, Picture) {
+        decode(bytes).expect("decoded as a picture")
+    }
+
+    fn gif(width: u32, height: u32, frames: usize) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut encoder = image::codecs::gif::GifEncoder::new(&mut bytes);
+        for i in 0..frames {
+            let shade = (i % 250) as u8;
+            let frame = RgbaImage::from_pixel(width, height, Rgba([shade, 0, 0, 255]));
+            encoder.encode_frame(image::Frame::new(frame)).unwrap();
+        }
+        drop(encoder);
+        bytes
+    }
+
+    /// An EXIF block holding one tag: orientation 6, a quarter turn clockwise.
+    const QUARTER_TURN: &[u8] = &[
+        b'M', b'M', 0, 42, 0, 0, 0, 8, // header, first directory at 8
+        0, 1, // one entry
+        0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, // orientation, SHORT, 6
+        0, 0, 0, 0, // no next directory
+    ];
+
+    const RED: [u8; 3] = [220, 20, 20];
+    const GREEN: [u8; 3] = [20, 220, 20];
+    const BLUE: [u8; 3] = [20, 20, 220];
+    const WHITE: [u8; 3] = [230, 230, 230];
+
+    /// 32 × 16 with its corners red, green, blue and white, clockwise from the
+    /// top left.
+    fn corners() -> RgbImage {
+        RgbImage::from_fn(32, 16, |x, y| {
+            Rgb(match (x < 16, y < 8) {
+                (true, true) => RED,
+                (false, true) => GREEN,
+                (false, false) => BLUE,
+                (true, false) => WHITE,
+            })
+        })
+    }
+
+    /// Checks `corners` after a quarter turn clockwise, in BGRA.
+    fn assert_turned(shown: &Picture, frame: usize) {
+        let pixels = shown.frames.as_bytes(frame).unwrap();
+        let size = shown.frames.size(frame);
+        assert_eq!((size.width.0, size.height.0), (16, 32));
+        for (x, y, [r, g, b]) in [(2, 2, WHITE), (13, 2, RED), (13, 29, GREEN), (2, 29, BLUE)] {
+            let at = (y * 16 + x) * 4;
+            for (got, want) in pixels[at..at + 3].iter().zip([b, g, r]) {
+                assert!(got.abs_diff(want) < 40, "at {x},{y}: {got} for {want}");
+            }
+        }
     }
 
     #[test]
@@ -656,8 +928,22 @@ mod tests {
                 }
                 _ => solid(8, 4),
             };
-            let shown = picture(&encoded(source, format));
-            assert_eq!((shown.width, shown.height), (8, 4), "{format:?}");
+            let bytes = encoded(source, format);
+            let (info, _) = picture(&bytes);
+            assert_eq!((info.width, info.height), (8, 4), "{format:?}");
+            let probed = read(&bytes, false).unwrap();
+            assert!(probed.media.is_none());
+            assert_eq!(probed.info, info);
+        }
+    }
+
+    #[test]
+    fn a_name_promises_a_picture_by_its_extension() {
+        for name in ["a.png", "a.JPG", "a.jpeg", "a.gif", "a.webp", "a.tif"] {
+            assert!(has_image_extension(Path::new(name)), "{name}");
+        }
+        for name in ["a.svg", "a.rs", "a", "a.avif"] {
+            assert!(!has_image_extension(Path::new(name)), "{name}");
         }
     }
 
@@ -675,55 +961,119 @@ mod tests {
     fn a_picture_over_the_dimension_bound_is_refused_and_a_long_one_scaled() {
         let bytes = encoded(solid(40, 10), ImageFormat::Png);
         assert!(decode_picture(&bytes, 399, 8192, 0).is_none());
-        let shown = decode_picture(&bytes, 400, 20, 0).expect("within the bound");
-        assert_eq!((shown.width, shown.height), (40, 10), "the file's own size");
+        let (info, shown) = decode_picture(&bytes, 400, 20, 0).expect("within the bound");
+        assert_eq!((info.width, info.height), (40, 10), "the file's own size");
         let texture = shown.frames.size(0);
         assert_eq!((texture.width.0, texture.height.0), (20, 5));
     }
 
     #[test]
     fn a_photo_is_turned_the_way_its_exif_says() {
-        let jpeg = encoded(solid(16, 8), ImageFormat::Jpeg);
-        // An APP1 segment holding one tag: Orientation = 6, a quarter turn.
-        let tiff: &[u8] = &[
-            b'M', b'M', 0, 42, 0, 0, 0, 8, // header, first directory at 8
-            0, 1, // one entry
-            0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, // orientation, SHORT, 6
-            0, 0, 0, 0, // no next directory
-        ];
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95)
+            .encode_image(&corners())
+            .unwrap();
         let mut turned = jpeg[..2].to_vec();
         turned.extend([0xff, 0xe1]);
-        turned.extend(((2 + 6 + tiff.len()) as u16).to_be_bytes());
+        turned.extend(((2 + 6 + QUARTER_TURN.len()) as u16).to_be_bytes());
         turned.extend(b"Exif\0\0");
-        turned.extend(tiff);
+        turned.extend(QUARTER_TURN);
         turned.extend(&jpeg[2..]);
-        let shown = picture(&turned);
-        assert_eq!((shown.width, shown.height), (8, 16));
-        assert_eq!(shown.frames.size(0).width.0, 8);
+        let (info, shown) = picture(&turned);
+        assert_eq!((info.width, info.height), (16, 32));
+        assert_turned(&shown, 0);
+    }
+
+    /// The image crate writes no animations in WebP, so one is put together
+    /// from two stills.
+    #[test]
+    fn an_animated_webp_is_turned_frame_by_frame() {
+        fn chunk(out: &mut Vec<u8>, name: &[u8; 4], body: &[u8]) {
+            out.extend(name);
+            out.extend((body.len() as u32).to_le_bytes());
+            out.extend(body);
+            if body.len() % 2 == 1 {
+                out.push(0);
+            }
+        }
+        fn u24(out: &mut Vec<u8>, n: u32) {
+            out.extend(&n.to_le_bytes()[..3]);
+        }
+        let still = encoded(DynamicImage::ImageRgb8(corners()), ImageFormat::WebP);
+        let mut body = b"WEBP".to_vec();
+        // Animation and EXIF.
+        let mut header = vec![0x0a, 0, 0, 0];
+        u24(&mut header, 31);
+        u24(&mut header, 15);
+        chunk(&mut body, b"VP8X", &header);
+        chunk(&mut body, b"ANIM", &[0; 6]);
+        for delay in [40, 70] {
+            let mut frame = Vec::new();
+            for n in [0, 0, 31, 15, delay] {
+                u24(&mut frame, n);
+            }
+            frame.push(0);
+            frame.extend(&still[12..]);
+            chunk(&mut body, b"ANMF", &frame);
+        }
+        chunk(&mut body, b"EXIF", QUARTER_TURN);
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend((body.len() as u32).to_le_bytes());
+        bytes.extend(body);
+
+        let (info, shown) = picture(&bytes);
+        assert_eq!((info.width, info.height), (16, 32));
+        assert_eq!(shown.frames.frame_count(), 2);
+        assert_turned(&shown, 0);
+        assert_turned(&shown, 1);
+        let delay = std::time::Duration::from(shown.frames.delay(1));
+        assert_eq!(delay.as_millis(), 70);
     }
 
     #[test]
     fn an_animated_gif_keeps_its_frames_unless_they_are_too_many() {
-        let mut bytes = Vec::new();
-        {
-            let mut encoder = image::codecs::gif::GifEncoder::new(&mut bytes);
-            for shade in [0, 120, 240] {
-                let frame = RgbaImage::from_pixel(4, 4, Rgba([shade, 0, 0, 255]));
-                encoder.encode_frame(image::Frame::new(frame)).unwrap();
-            }
-        }
-        assert_eq!(picture(&bytes).frames.frame_count(), 3);
-        let still = decode_picture(&bytes, 16, 8192, 4 * 4 * 4 * 2).unwrap();
+        let bytes = gif(4, 4, 3);
+        assert_eq!(picture(&bytes).1.frames.frame_count(), 3);
+        let (_, still) = decode_picture(&bytes, 16, 8192, 4 * 4 * 4 * 2).unwrap();
         assert_eq!(still.frames.frame_count(), 1);
+
+        let at_the_cap = picture(&gif(1, 1, MAX_ANIMATION_FRAMES)).1;
+        assert_eq!(at_the_cap.frames.frame_count(), MAX_ANIMATION_FRAMES);
+        let past_it = picture(&gif(1, 1, MAX_ANIMATION_FRAMES + 1)).1;
+        assert_eq!(past_it.frames.frame_count(), 1);
+    }
+
+    #[test]
+    fn a_gif_frame_larger_than_its_canvas_is_refused() {
+        for frames in [1, 2] {
+            let mut bytes = gif(64, 64, frames);
+            assert!(decode(&bytes).is_some());
+            // The logical screen's width and height, after "GIF89a".
+            bytes[6..10].copy_from_slice(&[4, 0, 4, 0]);
+            assert!(read(&bytes, false).is_some(), "the header looks fine");
+            assert!(decode(&bytes).is_none(), "{frames} frames");
+        }
     }
 
     #[test]
     fn transparency_is_noticed_and_colours_reach_gpui_as_bgra() {
         let clear = RgbaImage::from_pixel(2, 2, Rgba([1, 2, 3, 0]));
-        let shown = picture(&encoded(DynamicImage::ImageRgba8(clear), ImageFormat::Png));
+        let (_, shown) = picture(&encoded(DynamicImage::ImageRgba8(clear), ImageFormat::Png));
         assert!(shown.transparent);
         assert_eq!(&shown.frames.as_bytes(0).unwrap()[..4], [3, 2, 1, 0]);
-        assert!(!picture(&encoded(solid(2, 2), ImageFormat::Png)).transparent);
+        assert!(
+            !picture(&encoded(solid(2, 2), ImageFormat::Png))
+                .1
+                .transparent
+        );
+    }
+
+    #[test]
+    fn the_budget_keeps_what_is_on_screen_and_then_the_most_recent() {
+        let loaded = [(40, false), (90, true), (20, false), (5, false)];
+        assert_eq!(over_budget(&loaded, 135), [2, 3]);
+        assert_eq!(over_budget(&loaded, 50), [0, 2, 3]);
+        assert!(over_budget(&loaded, 155).is_empty());
     }
 
     #[test]
@@ -742,34 +1092,119 @@ mod tests {
 
 #[cfg(test)]
 mod gpui_tests {
+    use std::io;
     use std::path::PathBuf;
-    use std::time::{Duration, Instant};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, SystemTime};
 
     use gpui::{Entity, TestAppContext, VisualTestContext};
     use image::{Rgb, RgbImage};
+    use tty7_core::host::local::LocalHost;
+    use tty7_core::host::{ContentLimits, ContentQuery, ContentResults, ShellInventory};
 
+    use super::super::DiskConflict;
+    use super::super::tests::{settle, wait};
     use super::tests::encoded;
     use super::*;
     use crate::ui::app::test_window::harness_with_tabs;
     use crate::ui::editor_session::{self, TabEditor};
+    use crate::ui::host_ops::{
+        Entry, Host, HostId, MTime, Meta, Output, SearchHit, SharedHost, WatchSub,
+    };
 
-    /// Files are read on a real thread; let them land.
-    fn wait(vcx: &mut VisualTestContext, done: impl Fn(&mut VisualTestContext) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            vcx.run_until_parked();
-            if done(vcx) {
-                return;
+    /// This machine, counting writes, and able to touch a file as soon as it
+    /// has been read.
+    struct RecordingHost {
+        inner: SharedHost,
+        writes: AtomicUsize,
+        touch_after_read: AtomicBool,
+    }
+
+    impl Host for RecordingHost {
+        fn id(&self) -> HostId {
+            self.inner.id()
+        }
+        fn separator(&self) -> char {
+            self.inner.separator()
+        }
+        fn is_absolute(&self, p: &Path) -> bool {
+            self.inner.is_absolute(p)
+        }
+        fn read_dir(&self, dir: &Path, root: Option<&Path>) -> io::Result<Vec<Entry>> {
+            self.inner.read_dir(dir, root)
+        }
+        fn stat(&self, p: &Path) -> io::Result<Meta> {
+            self.inner.stat(p)
+        }
+        fn read_file(&self, p: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+            let bytes = self.inner.read_file(p, max_bytes);
+            if self.touch_after_read.load(Ordering::SeqCst) {
+                age(p, 60);
             }
-            assert!(Instant::now() < deadline, "never happened");
-            std::thread::sleep(Duration::from_millis(10));
+            bytes
+        }
+        fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
+            self.inner.canonicalize(p)
+        }
+        fn search(
+            &self,
+            roots: &[PathBuf],
+            query: &str,
+            limit: usize,
+            max_dirs: usize,
+            show_hidden: bool,
+        ) -> io::Result<Vec<SearchHit>> {
+            self.inner
+                .search(roots, query, limit, max_dirs, show_hidden)
+        }
+        fn search_content(
+            &self,
+            roots: &[PathBuf],
+            query: &ContentQuery,
+            limits: &ContentLimits,
+        ) -> io::Result<ContentResults> {
+            self.inner.search_content(roots, query, limits)
+        }
+        fn write_file(&self, p: &Path, bytes: &[u8]) -> io::Result<Meta> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            self.inner.write_file(p, bytes)
+        }
+        fn create_file_new(&self, p: &Path) -> io::Result<()> {
+            self.inner.create_file_new(p)
+        }
+        fn create_dir(&self, p: &Path, recursive: bool) -> io::Result<()> {
+            self.inner.create_dir(p, recursive)
+        }
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.inner.rename(from, to)
+        }
+        fn remove(&self, p: &Path, recursive: bool) -> io::Result<()> {
+            self.inner.remove(p, recursive)
+        }
+        fn repo_root(&self, p: &Path) -> io::Result<Option<PathBuf>> {
+            self.inner.repo_root(p)
+        }
+        fn git(&self, cwd: &Path, args: &[&str]) -> io::Result<Output> {
+            self.inner.git(cwd, args)
+        }
+        fn shells(&self) -> io::Result<ShellInventory> {
+            self.inner.shells()
+        }
+        fn watch(&self, dirs: &[PathBuf]) -> io::Result<WatchSub> {
+            self.inner.watch(dirs)
         }
     }
 
-    fn draw(vcx: &mut VisualTestContext) {
-        vcx.run_until_parked();
-        let _ = vcx.update(|window, cx| window.draw(cx));
-        vcx.run_until_parked();
+    /// Sets a file's modification time to `seconds` after a fixed past one, so
+    /// any write is visible in it.
+    fn age(file: &Path, seconds: u64) {
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 + seconds);
+        let file = std::fs::File::options().write(true).open(file).unwrap();
+        file.set_modified(at).unwrap();
+    }
+
+    fn mtime(file: &Path) -> SystemTime {
+        std::fs::metadata(file).unwrap().modified().unwrap()
     }
 
     fn png(width: u32) -> Vec<u8> {
@@ -784,23 +1219,52 @@ mod gpui_tests {
         (dir, file)
     }
 
-    fn open(app: &Entity<Tty7App>, vcx: &mut VisualTestContext, path: &Path) -> BufferId {
-        app.update_in(vcx, |app, window, cx| {
-            app.open_file_in_editor(path, window, cx);
+    fn view_of(app: &Entity<Tty7App>, vcx: &mut VisualTestContext) -> Entity<MediaView> {
+        app.read_with(vcx, |app, _| app.active_media().expect("media"))
+    }
+
+    fn loaded(view: &Entity<MediaView>, vcx: &mut VisualTestContext) -> bool {
+        view.read_with(vcx, |v, _| v.decoded_bytes().is_some())
+    }
+
+    fn open_on(
+        app: &Entity<Tty7App>,
+        vcx: &mut VisualTestContext,
+        host: Option<SharedHost>,
+        path: &Path,
+    ) -> BufferId {
+        app.update_in(vcx, |app, window, cx| match host {
+            Some(host) => app.editor_open_on_host(host, path, window, cx),
+            None => app.open_file_in_editor(path, window, cx),
         });
         wait(vcx, |vcx| {
             app.read_with(vcx, |app, _| {
                 app.active_buffer().is_some_and(|f| f.path == path)
             })
         });
-        draw(vcx);
+        settle(vcx);
         app.read_with(vcx, |app, _| app.active_buffer().unwrap().id())
     }
 
-    fn width(app: &Entity<Tty7App>, vcx: &mut VisualTestContext, id: BufferId) -> u32 {
-        app.read_with(vcx, |app, cx| {
-            let view = app.buffer(id).unwrap().media.as_ref().expect("media");
-            view.read(cx).picture().width
+    fn open(app: &Entity<Tty7App>, vcx: &mut VisualTestContext, path: &Path) -> BufferId {
+        open_on(app, vcx, None, path)
+    }
+
+    /// Lets a read on the host's thread land, when there is nothing on screen
+    /// to wait for.
+    fn linger(vcx: &mut VisualTestContext) {
+        for _ in 0..20 {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        settle(vcx);
+    }
+
+    fn recording() -> Arc<RecordingHost> {
+        Arc::new(RecordingHost {
+            inner: LocalHost::new(),
+            writes: AtomicUsize::new(0),
+            touch_after_read: AtomicBool::new(false),
         })
     }
 
@@ -808,20 +1272,24 @@ mod gpui_tests {
     fn no_save_command_ever_writes_a_picture(cx: &mut TestAppContext) {
         let bytes = png(8);
         let (_dir, file) = fixture("shot.png", &bytes);
+        age(&file, 0);
+        let written = mtime(&file);
         let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
         crate::ui::i18n::set_locale("en");
-        let id = open(&app, &mut vcx, &file);
-        assert_eq!(width(&app, &mut vcx, id), 8);
+        let host = recording();
+        let id = open_on(&app, &mut vcx, Some(host.clone()), &file);
 
         let unchanged = |what: &str, vcx: &mut VisualTestContext| {
-            // Long enough for a write on the host's thread to show.
-            vcx.run_until_parked();
-            std::thread::sleep(Duration::from_millis(100));
-            vcx.run_until_parked();
+            linger(vcx);
+            assert_eq!(host.writes.load(Ordering::SeqCst), 0, "{what}");
             assert_eq!(std::fs::read(&file).unwrap(), bytes, "{what}");
+            assert_eq!(mtime(&file), written, "{what}");
+            assert!(!vcx.did_prompt_for_new_path(), "{what}");
+            assert!(!vcx.has_pending_prompt(), "{what}");
             app.read_with(vcx, |app, _| {
                 let f = app.buffer(id).unwrap();
                 assert!(!f.dirty && !f.saving && f.path == file, "{what}");
+                assert!(app.editor.bar.is_none(), "{what}");
             });
         };
         app.update_in(&mut vcx, |app, window, cx| {
@@ -859,7 +1327,7 @@ mod gpui_tests {
         let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
         crate::ui::i18n::set_locale("en");
         let id = open(&app, &mut vcx, &file);
-        let view = app.read_with(&vcx, |app, _| app.active_media().unwrap());
+        let view = view_of(&app, &mut vcx);
         view.update(&mut vcx, |view, cx| view.zoom_in(cx));
 
         // A text file is text whatever it is called.
@@ -876,13 +1344,30 @@ mod gpui_tests {
     }
 
     #[gpui::test]
+    fn a_picture_wins_over_the_remembered_markdown_preview(cx: &mut TestAppContext) {
+        let (_dir, file) = fixture("photo.md", &png(8));
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        crate::ui::i18n::set_locale("en");
+        vcx.update(|_, cx| {
+            let mut cfg = cx.global::<crate::core::config::Config>().clone();
+            cfg.editor_markdown_preview = true;
+            cx.set_global(cfg);
+        });
+        let id = open(&app, &mut vcx, &file);
+        app.read_with(&vcx, |app, _| {
+            let f = app.buffer(id).unwrap();
+            assert!(f.media.is_some() && !f.preview);
+        });
+    }
+
+    #[gpui::test]
     fn ctrl_wheel_zooms_and_dragging_pans(cx: &mut TestAppContext) {
         let (_dir, file) = fixture("wide.png", &png(4000));
         let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
         crate::ui::i18n::set_locale("en");
         open(&app, &mut vcx, &file);
-        draw(&mut vcx);
-        let view = app.read_with(&vcx, |app, _| app.active_media().unwrap());
+        settle(&mut vcx);
+        let view = view_of(&app, &mut vcx);
         let (bounds, fitted) = view.read_with(&vcx, |v, _| (v.bounds, v.placement().scale));
         assert!(
             bounds.size.width > px(0.) && fitted < 1.,
@@ -895,12 +1380,12 @@ mod gpui_tests {
             modifiers: gpui::Modifiers::control(),
             ..Default::default()
         });
-        draw(&mut vcx);
+        settle(&mut vcx);
         let zoomed = view.read_with(&vcx, |v, _| v.placement().scale);
         assert_eq!(zoomed, fitted * ZOOM_STEP);
 
         view.update(&mut vcx, |v, cx| v.zoom_actual(cx));
-        draw(&mut vcx);
+        settle(&mut vcx);
         let from = bounds.center();
         let to = point(from.x - px(40.), from.y);
         let none = gpui::Modifiers::none();
@@ -911,49 +1396,86 @@ mod gpui_tests {
         assert!(app.update_in(&mut vcx, |app, window, cx| {
             app.editor_panel_has_focus(window, cx)
         }));
+
+        // Let go outside the pane: the drag is over.
+        let outside = point(bounds.left() - px(20.), from.y);
+        vcx.simulate_mouse_down(from, MouseButton::Left, none);
+        vcx.simulate_mouse_up(outside, MouseButton::Left, none);
+        assert!(view.read_with(&vcx, |v, _| v.drag.is_none()));
     }
 
     #[gpui::test]
     fn a_picture_follows_the_disk_and_goes_when_closed(cx: &mut TestAppContext) {
         let (_dir, file) = fixture("shot.png", &png(8));
+        age(&file, 0);
         let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
         crate::ui::i18n::set_locale("en");
-        let id = open(&app, &mut vcx, &file);
+        let host = recording();
+        let id = open_on(&app, &mut vcx, Some(host.clone()), &file);
+        let view = view_of(&app, &mut vcx);
+        let reload = |app: &Entity<Tty7App>, vcx: &mut VisualTestContext| {
+            app.update_in(vcx, |app, window, cx| {
+                app.editor_reload_from_disk(id, window, cx)
+            });
+        };
 
         std::fs::write(&file, png(12)).unwrap();
-        app.update_in(&mut vcx, |app, window, cx| {
-            app.editor_reload_from_disk(id, window, cx)
+        age(&file, 10);
+        // Written to again while the new version is being read.
+        host.touch_after_read.store(true, Ordering::SeqCst);
+        reload(&app, &mut vcx);
+        wait(&mut vcx, |vcx| {
+            view.read_with(vcx, |v, _| v.info.width == 12)
         });
-        wait(&mut vcx, |vcx| width(&app, vcx, id) == 12);
+        host.touch_after_read.store(false, Ordering::SeqCst);
+        let recorded = app.read_with(&vcx, |app, _| app.buffer(id).unwrap().disk_mtime);
+        let before_read = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_010);
+        assert_eq!(
+            recorded,
+            Some(MTime::from_system_time(before_read)),
+            "the version read, not the one that followed"
+        );
+
+        // Deleted, as far as the tree knows, with a reload on its way.
+        reload(&app, &mut vcx);
+        app.update(&mut vcx, |app, cx| {
+            app.editor_path_removed(host.id(), &file, cx)
+        });
+        linger(&mut vcx);
+        let conflict = app.read_with(&vcx, |app, _| app.buffer(id).unwrap().conflict);
+        assert_eq!(conflict, Some(DiskConflict::Deleted));
 
         std::fs::remove_file(&file).unwrap();
-        app.update_in(&mut vcx, |app, window, cx| {
-            app.editor_reload_from_disk(id, window, cx)
-        });
-        wait(&mut vcx, |vcx| {
-            app.read_with(vcx, |app, _| {
-                app.buffer(id).unwrap().conflict == Some(DiskConflict::Deleted)
-            })
-        });
-        draw(&mut vcx);
+        reload(&app, &mut vcx);
+        linger(&mut vcx);
+        assert!(loaded(&view, &mut vcx), "the picture stays up");
 
-        let view = app.read_with(&vcx, |app, _| app.active_media().unwrap().downgrade());
+        let weak = view.downgrade();
+        drop(view);
         app.update_in(&mut vcx, |app, window, cx| {
             app.editor_close_file(0, window, cx)
         });
-        draw(&mut vcx);
-        assert!(view.upgrade().is_none(), "nothing holds the picture");
+        settle(&mut vcx);
+        assert!(weak.upgrade().is_none(), "nothing holds the picture");
         assert!(!file.exists(), "closing does not bring it back");
     }
 
     #[gpui::test]
-    fn a_picture_comes_back_after_a_restart(cx: &mut TestAppContext) {
-        let (_dir, file) = fixture("shot.png", &png(8));
+    fn only_what_is_shown_is_decoded_and_only_so_much_is_kept(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::ui::code_editor::tests::test_real_dir(dir.path());
+        let files: Vec<PathBuf> = ["a.png", "b.png", "c.png"]
+            .iter()
+            .map(|name| root.join(name))
+            .collect();
+        for file in &files {
+            std::fs::write(file, png(8)).unwrap();
+        }
         let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
         crate::ui::i18n::set_locale("en");
         let state = TabEditor {
-            files: vec![file.clone()],
-            active: 0,
+            files: files.clone(),
+            active: 1,
             visible: true,
             split: None,
         };
@@ -964,10 +1486,48 @@ mod gpui_tests {
             app.editor_restore_active(window, cx);
         });
         wait(&mut vcx, |vcx| {
-            app.read_with(vcx, |app, _| app.active_media().is_some())
+            settle(vcx);
+            app.read_with(vcx, |app, cx| {
+                app.active_media()
+                    .is_some_and(|v| v.read(cx).decoded_bytes().is_some())
+            })
         });
+        let views: Vec<Entity<MediaView>> = app.read_with(&vcx, |app, _| {
+            app.tab_code()
+                .unwrap()
+                .files
+                .iter()
+                .map(|id| app.buffer(*id).unwrap().media.clone().unwrap())
+                .collect()
+        });
+        let held = |vcx: &mut VisualTestContext| -> Vec<bool> {
+            views.iter().map(|v| loaded(v, vcx)).collect()
+        };
+        assert_eq!(held(&mut vcx), [false, true, false]);
         app.update(&mut vcx, |app, cx| app.editor_record_sessions(cx));
         let recorded = vcx.update(|_, cx| editor_session::get(cx, tab)).unwrap();
         assert_eq!(recorded, state);
+
+        // Room for two of these: 8 × 6 RGBA each.
+        vcx.update(|_, cx| cx.default_global::<PictureCache>().budget = 2 * 8 * 6 * 4);
+        views[1].update(&mut vcx, |view, cx| view.zoom_in(cx));
+        let show = |pos: usize, vcx: &mut VisualTestContext| {
+            app.update_in(vcx, |app, window, cx| app.editor_activate(pos, window, cx));
+            wait(vcx, |vcx| {
+                settle(vcx);
+                loaded(&views[pos], vcx)
+            });
+        };
+        show(0, &mut vcx);
+        assert_eq!(held(&mut vcx), [true, true, false]);
+        show(2, &mut vcx);
+        assert_eq!(
+            held(&mut vcx),
+            [true, false, true],
+            "b was shown longest ago"
+        );
+        show(1, &mut vcx);
+        assert_eq!(held(&mut vcx), [false, true, true]);
+        assert_eq!(views[1].read_with(&vcx, |v, _| v.readout().2), "125%");
     }
 }

@@ -1188,6 +1188,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::EditorSelections => "（{n} 个选区）",
         L10nKey::EditorEdit => "编辑",
         L10nKey::EditorPreview => "预览",
+        L10nKey::EditorImageFailed => "无法加载此图片",
         L10nKey::EditorImageZoomIn => "放大",
         L10nKey::EditorImageZoomOut => "缩小",
         L10nKey::EditorImageFit => "适应窗口",

@@ -993,6 +993,7 @@ l10n_keys! {
     EditorSelections,
     EditorEdit,
     EditorPreview,
+    EditorImageFailed,
     EditorImageZoomIn,
     EditorImageZoomOut,
     EditorImageFit,

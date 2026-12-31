@@ -308,7 +308,7 @@ impl Tty7App {
 
     /// Where the caret is in the buffer in front, if there is one.
     fn nav_here(&self, cx: &gpui::App) -> Option<Sample> {
-        let f = self.active_buffer().filter(|f| f.media.is_none())?;
+        let f = self.active_text_buffer()?;
         let state = f.input.read(cx);
         Some(Sample {
             at: NavLocation {
@@ -540,7 +540,7 @@ impl Tty7App {
             }
             self.close_search(window, cx);
         }
-        let Some(f) = self.active_buffer().filter(|f| f.media.is_none()) else {
+        let Some(f) = self.active_text_buffer() else {
             return;
         };
         let id = f.id();
@@ -581,7 +581,7 @@ impl Tty7App {
     /// Symbols with a file in front.
     pub(crate) fn editor_search_tabs(&self) -> Vec<SearchTab> {
         let mut tabs = vec![SearchTab::Files];
-        if self.active_buffer().is_some_and(|f| f.media.is_none()) {
+        if self.active_text_buffer().is_some() {
             tabs.push(SearchTab::Symbols);
         }
         tabs

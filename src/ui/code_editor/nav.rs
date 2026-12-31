@@ -372,6 +372,19 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A web page's history is its own, not the carets'.
+        let web = self.active_buffer().filter(|f| f.web.is_some());
+        if let Some(id) = web.map(|f| f.id()) {
+            self.editor_web_command(
+                id,
+                match forward {
+                    true => super::web::address::PageCommand::Forward,
+                    false => super::web::address::PageCommand::Back,
+                },
+                cx,
+            );
+            return;
+        }
         let Some(tab) = self.nav_tab() else { return };
         // Settle the caret's latest move first, or a jump made since the
         // last draw would be lost.
@@ -764,6 +777,9 @@ impl Tty7App {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let f = self.buffer(id)?;
+        if f.web.is_some() {
+            return Some(self.render_web_header(f, slot, cx));
+        }
         let caret = f.input.read(cx).cursor_position();
         let segments: Vec<String> = if f.untitled.is_some() {
             vec![f.label().to_string()]

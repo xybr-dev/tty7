@@ -27,8 +27,9 @@ use super::typeahead::{RawInput, Typeahead};
 use crate::core::actions::{
     CloseActiveTab, CopyLinkPathUnderPointer, DecreaseFontSize, ForkAgentSessionDown,
     ForkAgentSessionLeft, ForkAgentSessionRight, ForkAgentSessionUp, IncreaseFontSize, NewTab,
-    OpenLinkUnderPointer, OpenLinkWithDefaultApp, RevealLinkUnderPointer, SaveAgentLaunchArgs,
-    SendBackTab, SendTab, SplitDown, SplitRight, ToggleMaximizePane,
+    OpenLinkAsPage, OpenLinkInBrowser, OpenLinkUnderPointer, OpenLinkWithDefaultApp,
+    RevealLinkUnderPointer, SaveAgentLaunchArgs, SendBackTab, SendTab, SplitDown, SplitRight,
+    ToggleMaximizePane,
 };
 use crate::core::config::{BellMode, Config, LinkFileOpen, MouseZoomModifier};
 use crate::core::shell_quote::quote_for_shell;
@@ -204,6 +205,19 @@ pub struct OpenFileRequested {
 }
 
 impl gpui::EventEmitter<OpenFileRequested> for TerminalView {}
+
+/// A click that asks for a page: a web link, or a local HTML file's "Open as
+/// Page".
+pub enum PageRequested {
+    Web {
+        url: String,
+        /// Reached through a loopback forward.
+        forwarded: bool,
+    },
+    File(std::path::PathBuf),
+}
+
+impl gpui::EventEmitter<PageRequested> for TerminalView {}
 
 pub struct NativeSshParts {
     terminal: RemoteTerminal,
@@ -6817,7 +6831,7 @@ impl TerminalView {
         }
         let include_loopback = self.can_forward_loopback(cx);
         self.menu_link = match self.resolve_link_at(col, row, true, include_loopback, cx) {
-            LinkAt::Found(target @ LinkTarget::File { .. }, ..) => Some(target),
+            LinkAt::Found(target, ..) => Some(target),
             _ => None,
         };
     }
@@ -6836,6 +6850,10 @@ impl TerminalView {
     }
 
     fn open_menu_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(url) = self.menu_link_url().map(str::to_string) {
+            self.open_url(&url, window, cx);
+            return;
+        }
         let Some(LinkTarget::File {
             path,
             line,
@@ -7049,13 +7067,69 @@ impl TerminalView {
         true
     }
 
-    fn open_url(&self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_url(&self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !crate::ui::code_editor::web::address::valid_link(url) {
+            return;
+        }
         match self.forwarded_loopback_url(url, cx) {
-            LoopbackOpen::Forwarded(url) => cx.open_url(&url),
-            LoopbackOpen::NotLoopback => cx.open_url(url),
+            LoopbackOpen::Forwarded(url) => self.send_url(&url, true, cx),
+            LoopbackOpen::NotLoopback => self.send_url(url, false, cx),
             LoopbackOpen::ForwardFailed(reason) => {
                 window.push_notification(reason, cx);
             }
+        }
+    }
+
+    /// A web link goes to the app, which knows where those open; anything
+    /// else to whatever the system has for it.
+    fn send_url(&self, url: &str, forwarded: bool, cx: &mut Context<Self>) {
+        // `localhost:3000` is a link too, written without its scheme.
+        let bare = !url.contains("://") && super::loopback::parse_loopback_url(url).is_some();
+        let url = match bare {
+            true => format!("http://{url}"),
+            false => url.to_string(),
+        };
+        match crate::ui::code_editor::web::address::is_web_url(&url) {
+            true => cx.emit(PageRequested::Web { url, forwarded }),
+            false => cx.open_url(&url),
+        }
+    }
+
+    /// "Open in Browser" on a web link: the default browser whatever "Open"
+    /// does, and still through a forward.
+    fn open_menu_link_in_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(LinkTarget::Url(url)) = self.menu_link.clone() else {
+            return;
+        };
+        let Some(url) = crate::ui::code_editor::web::address::accept(&url) else {
+            return;
+        };
+        match self.forwarded_loopback_url(&url, cx) {
+            LoopbackOpen::Forwarded(url) => cx.open_url(&url),
+            LoopbackOpen::NotLoopback => cx.open_url(&url),
+            LoopbackOpen::ForwardFailed(reason) => {
+                window.push_notification(reason, cx);
+            }
+        }
+    }
+
+    /// The file under the menu that can be shown as a page.
+    fn menu_link_page(&self) -> Option<&std::path::Path> {
+        match self.menu_link.as_ref()? {
+            LinkTarget::File {
+                path,
+                is_dir: false,
+                ..
+            } if crate::ui::code_editor::web::page_offered(self.host_id, path) => Some(path),
+            _ => None,
+        }
+    }
+
+    /// The web address under the menu.
+    fn menu_link_url(&self) -> Option<&str> {
+        match self.menu_link.as_ref()? {
+            LinkTarget::Url(url) => Some(url),
+            LinkTarget::File { .. } => None,
         }
     }
 
@@ -8275,6 +8349,14 @@ impl Render for TerminalView {
             .on_action(cx.listener(|this, _: &OpenLinkWithDefaultApp, window, cx| {
                 this.open_menu_link_with_default_app(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &OpenLinkInBrowser, window, cx| {
+                this.open_menu_link_in_browser(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenLinkAsPage, _w, cx| {
+                if let Some(path) = this.menu_link_page() {
+                    cx.emit(PageRequested::File(path.to_path_buf()));
+                }
+            }))
             .on_action(cx.listener(|this, _: &RevealLinkUnderPointer, window, cx| {
                 this.reveal_menu_link(window, cx);
             }))
@@ -8332,10 +8414,17 @@ impl Render for TerminalView {
                         let label = link_menu_label(path);
                         let default_app =
                             offers_default_app_open(local, cx.global::<Config>().file_open_mode());
+                        let page = view.menu_link_page().is_some();
                         menu.min_w(px(220.))
                             .action_context(menu_focus.clone())
                             .label(label)
                             .menu(t(L10nKey::AppMenuOpenLink), Box::new(OpenLinkUnderPointer))
+                            .when(page, |menu| {
+                                menu.menu(
+                                    t(L10nKey::FileTreeContextOpenAsPage),
+                                    Box::new(OpenLinkAsPage),
+                                )
+                            })
                             .when(default_app, |menu| {
                                 menu.menu(
                                     t(L10nKey::AppMenuOpenLinkWithDefaultApp),
@@ -8356,6 +8445,19 @@ impl Render for TerminalView {
                             )
                             .separator()
                     }
+                    None => menu,
+                };
+                let web = view
+                    .menu_link_url()
+                    .filter(|url| crate::ui::code_editor::web::address::is_web_url(url));
+                let menu = match web {
+                    Some(url) => menu
+                        .min_w(px(220.))
+                        .action_context(menu_focus.clone())
+                        .label(url_menu_label(url))
+                        .menu(t(L10nKey::AppMenuOpenLink), Box::new(OpenLinkUnderPointer))
+                        .menu(t(L10nKey::PanelOpenInBrowser), Box::new(OpenLinkInBrowser))
+                        .separator(),
                     None => menu,
                 };
                 let menu = menu
@@ -8464,6 +8566,15 @@ fn link_menu_label(path: &std::path::Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string())
+}
+
+/// The address as the context menu heads itself with it.
+fn url_menu_label(url: &str) -> String {
+    let shown = crate::ui::code_editor::web::address::without_userinfo(url);
+    match shown.char_indices().nth(60) {
+        Some((cut, _)) => format!("{}…", &shown[..cut]),
+        None => shown,
+    }
 }
 
 fn menu_row_with_hint(

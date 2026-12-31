@@ -353,7 +353,7 @@ impl SaveBytes {
         text: &str,
         format: &TextFormat,
     ) -> Option<Result<Self, editor_text::EncodeError>> {
-        if file.media.is_some() {
+        if !file.has_text() {
             return None;
         }
         Some(editor_text::encode(text, format).map(Self))
@@ -1779,6 +1779,7 @@ mod gpui_tests {
             active: 1,
             visible: true,
             split: None,
+            web: Vec::new(),
         };
         let (tab, views) = restore(&app, &mut vcx, state.clone());
         let held = |vcx: &mut VisualTestContext| -> Vec<bool> {

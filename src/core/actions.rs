@@ -31,6 +31,8 @@ actions!(
         CopyPaneAddress,
         OpenLinkUnderPointer,
         OpenLinkWithDefaultApp,
+        OpenLinkInBrowser,
+        OpenLinkAsPage,
         RevealLinkUnderPointer,
         CopyLinkPathUnderPointer,
         MarkTabUnread,

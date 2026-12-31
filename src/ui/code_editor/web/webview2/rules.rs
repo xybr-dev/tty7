@@ -8,6 +8,8 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_perc
 use tty7_core::host::Host;
 use wry::http::{Method, Request, Response, header};
 
+use super::super::address::Navigation;
+
 /// The protocol pages are served by. WebView2 knows it as
 /// `http://tty7page.<host>`.
 pub(super) const SCHEME: &str = "tty7page";
@@ -211,15 +213,7 @@ pub(super) fn respond(host: &dyn Host, site: &Site, request: &Request<Vec<u8>>) 
     reply(200, kind, body)
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum Navigation {
-    /// The page's own files.
-    Stay,
-    /// A web link someone clicked: the default browser's.
-    Browse,
-    Refuse,
-}
-
+/// `Stay` is the page's own files, `Browse` a web link someone clicked.
 pub(super) fn navigation(url: &str, origin: &str, clicked: bool) -> Navigation {
     if url
         .strip_prefix(origin)

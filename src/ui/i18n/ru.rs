@@ -679,6 +679,29 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsForwardSshLoopbackLinksDesc => {
             "Открывать здесь localhost-ссылки удалённой панели."
         }
+        L10nKey::OpenLinksWith => "Открывать ссылки в",
+        L10nKey::SettingsOpenLinksDesc => "{modifier}-щелчок по веб-ссылке открывает её здесь",
+        L10nKey::SettingsOpenLinksTab => "Вкладка tty7",
+        L10nKey::SettingsOpenLinksBrowser => "Браузер",
+        L10nKey::SettingsSearchOpenLinksWithKeywords => {
+            "ссылка веб браузер открыть вкладка link url web"
+        }
+        L10nKey::ClearWebData => "Очистить данные веб-вкладок",
+        L10nKey::ClearWebDataDesc => "Cookie, входы и кэш, сохранённые веб-вкладками",
+        L10nKey::SettingsSearchClearWebDataKeywords => {
+            "веб cookie кэш выйти очистить данные просмотра clear"
+        }
+        L10nKey::WebDataCleared => "Данные веб-вкладок очищены",
+        L10nKey::WebDataNotCleared => "Не удалось очистить данные веб-вкладок",
+        L10nKey::WebDataNeedsTab => "Сначала откройте веб-вкладку, затем очистите данные",
+        L10nKey::WebDownloadRefused => {
+            "Веб-вкладки не скачивают файлы. Используйте «Открыть в браузере»."
+        }
+        L10nKey::WebBack => "Назад",
+        L10nKey::WebForward => "Вперёд",
+        L10nKey::WebStop => "Остановить загрузку",
+        L10nKey::WebCopyAddress => "Копировать адрес",
+        L10nKey::WebNotSecure => "Не защищено",
         L10nKey::OpenFilesWith => "Открывать файлы в",
         L10nKey::SettingsOpenFilesWithDesc => {
             "Можно использовать {path}, {line}, {column}. Если поле пустое, файл откроется в приложении по умолчанию."

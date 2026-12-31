@@ -137,7 +137,9 @@ impl Tty7App {
             .into_iter()
             .filter_map(|id| {
                 let f = self.buffer(id)?;
-                let dir = if f.untitled.is_some() {
+                let dir = if let Some(web) = &f.web {
+                    super::web::address::display(&web.url).host
+                } else if f.untitled.is_some() {
                     String::new()
                 } else {
                     let local = f.host.id() == local_host;

@@ -911,6 +911,7 @@ impl Tty7App {
         let smooth_scroll = cfg.smooth_scroll;
         let bell = cfg.bell;
         let link_file_open = cfg.file_open_mode();
+        let link_url_open = cfg.link_url_open;
         // A bucket highlights only on an exact match; any other value gets a
         // "Custom (N)" cell so the highlight never claims a number the config
         // does not have (#550).
@@ -954,6 +955,53 @@ impl Tty7App {
                 this.set_link_file_open(mode, cx);
             },
         );
+        // Web tabs exist on Windows alone, so the choice does too.
+        let web_rows = cfg!(windows).then(|| {
+            let control = self.settings_choice(
+                "term-link-url-open",
+                &[
+                    t(L10nKey::SettingsOpenLinksTab),
+                    t(L10nKey::SettingsOpenLinksBrowser),
+                ],
+                match link_url_open {
+                    LinkUrlOpen::Internal => 0,
+                    LinkUrlOpen::Browser => 1,
+                },
+                cx,
+                |this, ix, _w, cx| {
+                    let mode = match ix {
+                        0 => LinkUrlOpen::Internal,
+                        _ => LinkUrlOpen::Browser,
+                    };
+                    this.set_link_url_open(mode, cx);
+                },
+            );
+            let clear = kit::button(
+                "term-clear-web-data",
+                t(L10nKey::ClearWebData),
+                BtnKind::Secondary,
+            )
+            .on_click(cx.listener(|this, _, window, cx| this.clear_web_data(window, cx)));
+            [
+                self.settings_row(
+                    t(L10nKey::OpenLinksWith),
+                    t_fmt(
+                        L10nKey::SettingsOpenLinksDesc,
+                        &[("modifier", LINK_MODIFIER_LABEL)],
+                    ),
+                    control,
+                    cx,
+                )
+                .into_any_element(),
+                self.settings_row(
+                    t(L10nKey::ClearWebData),
+                    t(L10nKey::ClearWebDataDesc),
+                    clear.into_any_element(),
+                    cx,
+                )
+                .into_any_element(),
+            ]
+        });
         // Only shown under `Command`: an empty box next to two working modes
         // reads as "this is what file links do".
         let link_file_command_row = (link_file_open == LinkFileOpen::Command).then(|| {
@@ -1118,7 +1166,8 @@ impl Tty7App {
                     .into_any_element(),
                 ]
                 .into_iter()
-                .chain(link_file_command_row),
+                .chain(link_file_command_row)
+                .chain(web_rows.into_iter().flatten()),
                 cx,
             ),
         ])

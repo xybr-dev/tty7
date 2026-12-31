@@ -138,6 +138,9 @@ pub(crate) struct OpenFile {
     /// written (see `media`).
     /// `input` is then empty and never drawn.
     media: Option<Entity<media::MediaView>>,
+    /// Set for a web page: there is no file, `path` is empty and `input` is
+    /// never drawn (see `web`).
+    web: Option<web::WebTab>,
     /// The rendered Markdown, made the first time the file is previewed and
     /// kept while it is open. Holding it here, rather than handing the text to
     /// a fresh `TextView` on every frame, is what keeps a long file usable:
@@ -158,7 +161,20 @@ impl OpenFile {
         self.input.entity_id()
     }
 
+    /// Whether there is a file at `path`.
+    fn is_file(&self) -> bool {
+        self.untitled.is_none() && self.web.is_none()
+    }
+
+    /// Whether `input` is the file's text, to be edited and saved.
+    fn has_text(&self) -> bool {
+        self.media.is_none() && self.web.is_none()
+    }
+
     fn label(&self) -> SharedString {
+        if let Some(web) = &self.web {
+            return web.label();
+        }
         if let Some(n) = self.untitled {
             return t_fmt(L10nKey::EditorUntitled, &[("n", &n.to_string())]).into();
         }
@@ -170,7 +186,7 @@ impl OpenFile {
     }
 
     fn is_at(&self, host: HostId, path: &Path) -> bool {
-        self.untitled.is_none() && self.host.id() == host && self.path == path
+        self.is_file() && self.host.id() == host && self.path == path
     }
 
     /// What takes the keyboard when this file is in front.
@@ -191,14 +207,14 @@ impl OpenFile {
     }
 
     fn language(&self) -> &'static str {
-        if self.untitled.is_some() || self.media.is_some() {
+        if !self.is_file() || self.media.is_some() {
             return "text";
         }
         language_for_path(&self.path)
     }
 
     fn local(&self) -> Option<LocalFile> {
-        let text = self.untitled.is_none() && self.media.is_none();
+        let text = self.is_file() && self.media.is_none();
         (text && self.host.id().is_local()).then(|| LocalFile {
             id: self.id(),
             input: self.input.clone(),
@@ -971,15 +987,15 @@ impl Tty7App {
 
     /// The buffer, if it is one with text to work on — not a picture.
     fn text_buffer(&self, id: BufferId) -> Option<&OpenFile> {
-        self.buffer(id).filter(|f| f.media.is_none())
+        self.buffer(id).filter(|f| f.has_text())
     }
 
     fn text_buffer_mut(&mut self, id: BufferId) -> Option<&mut OpenFile> {
-        self.buffer_mut(id).filter(|f| f.media.is_none())
+        self.buffer_mut(id).filter(|f| f.has_text())
     }
 
     fn active_text_buffer(&self) -> Option<&OpenFile> {
-        self.active_buffer().filter(|f| f.media.is_none())
+        self.active_buffer().filter(|f| f.has_text())
     }
 
     fn buffer_at(&self, host: HostId, path: &Path) -> Option<BufferId> {
@@ -999,9 +1015,7 @@ impl Tty7App {
     /// been saved anywhere yet.
     pub(crate) fn editor_active_location(&self) -> Option<(HostId, &Path)> {
         let f = self.active_buffer()?;
-        f.untitled
-            .is_none()
-            .then(|| (f.host.id(), f.path.as_path()))
+        f.is_file().then(|| (f.host.id(), f.path.as_path()))
     }
 
     fn tab_index_of(&self, tab: TabId) -> Option<usize> {
@@ -1068,7 +1082,7 @@ impl Tty7App {
             .editor
             .buffers
             .iter()
-            .filter(|f| f.untitled.is_none() && f.host.id() == watch_host)
+            .filter(|f| f.is_file() && f.host.id() == watch_host)
             .map(|f| f.path.clone())
             .collect();
         let dirs: HashSet<PathBuf> = files
@@ -1546,6 +1560,7 @@ impl Tty7App {
             preview,
             wrap,
             media: None,
+            web: None,
             preview_doc: None,
             gutter: git_gutter,
             _sub: sub,
@@ -1774,7 +1789,7 @@ impl Tty7App {
         let Some(f) = self.buffer_mut(id) else {
             return;
         };
-        if f.media.is_some() {
+        if !f.has_text() {
             return;
         }
         f.wrap = !f.wrap;
@@ -2525,7 +2540,7 @@ impl Tty7App {
     /// Types `@path` into the running agent's prompt, with the selected
     /// lines after it when there are any.
     fn editor_attach_to_agent(&mut self, id: BufferId, cx: &mut Context<Self>) {
-        let Some(f) = self.buffer(id).filter(|f| f.untitled.is_none()) else {
+        let Some(f) = self.buffer(id).filter(|f| f.is_file()) else {
             return;
         };
         let state = f.input.read(cx);
@@ -2555,7 +2570,7 @@ impl Tty7App {
             return menu;
         };
         let mut menu = menu.min_w(px(220.)).action_context(f.focus_handle(cx));
-        if f.untitled.is_none() {
+        if f.is_file() {
             menu = menu
                 .item(
                     PopupMenuItem::new(t(L10nKey::FileTreeContextAttachAgent)).on_click({
@@ -2677,7 +2692,7 @@ impl Tty7App {
         app: &gpui::WeakEntity<Self>,
         cx: &gpui::App,
     ) -> PopupMenu {
-        let Some(f) = self.buffer(id).filter(|f| f.untitled.is_none()) else {
+        let Some(f) = self.buffer(id).filter(|f| f.is_file()) else {
             return menu;
         };
         let path = f.path.clone();
@@ -2973,7 +2988,7 @@ impl Tty7App {
     ) {
         let mut moved = false;
         for f in self.editor.buffers.iter_mut() {
-            if f.untitled.is_some() || f.host.id() != host {
+            if !f.is_file() || f.host.id() != host {
                 continue;
             }
             let Ok(rest) = f.path.strip_prefix(from) else {
@@ -3005,7 +3020,7 @@ impl Tty7App {
         cx: &mut Context<Self>,
     ) {
         for f in self.editor.buffers.iter_mut() {
-            if f.untitled.is_none() && f.host.id() == host && f.path.starts_with(path) {
+            if f.is_file() && f.host.id() == host && f.path.starts_with(path) {
                 f.conflict = Some(DiskConflict::Deleted);
                 f.disk_mtime = None;
                 f.abandon_reads(cx);
@@ -3097,7 +3112,7 @@ impl Tty7App {
         let Some(f) = self.buffer(id) else {
             return;
         };
-        if f.untitled.is_some() {
+        if !f.is_file() {
             return;
         }
         if f.media.is_some() {
@@ -3277,7 +3292,10 @@ impl Tty7App {
         };
         // The left group can be empty while the right is not: it held only
         // files that are not recorded (untitled, remote).
-        if state.files.is_empty() && state.split.as_ref().is_none_or(|s| s.files.is_empty()) {
+        if state.files.is_empty()
+            && state.web.is_empty()
+            && state.split.as_ref().is_none_or(|s| s.files.is_empty())
+        {
             return;
         }
         let Some(host) = self.active_host(cx) else {
@@ -3330,18 +3348,56 @@ impl Tty7App {
                     }
                     (ids, at)
                 };
-                let (left, left_active) = group(&state.files, state.active);
-                let right = state
+                let (mut left, mut left_active) = group(&state.files, state.active);
+                let mut right = state
                     .split
                     .as_ref()
                     .map(|s| (group(&s.files, s.active), s.focused));
+                let mut restored: Vec<BufferId> = opened.iter().map(|(_, id)| *id).collect();
+                let mut left_web = std::collections::HashMap::new();
+                for (index, record) in state.web.iter().enumerate() {
+                    let Some(url) = web::address::accept(&record.url) else {
+                        continue;
+                    };
+                    let shared = record
+                        .shared
+                        .filter(|_| record.right)
+                        .and_then(|key| left_web.remove(&(key, record.url.as_str())));
+                    let id = shared.unwrap_or_else(|| {
+                        app.editor_new_web_buffer(web::WebTab::new(url), window, cx)
+                    });
+                    if !record.right {
+                        left_web.insert((index, record.url.as_str()), id);
+                    }
+                    let (ids, active) = match record.right {
+                        false => (&mut left, &mut left_active),
+                        true => {
+                            let ((ids, active), _) = right.get_or_insert_default();
+                            (ids, active)
+                        }
+                    };
+                    let at = record.at.min(ids.len());
+                    if record.front {
+                        *active = at;
+                    } else if at <= *active && !ids.is_empty() {
+                        *active += 1;
+                    }
+                    ids.insert(at, id);
+                    restored.push(id);
+                }
                 let Some(tab_ix) = app.tab_index_of(tab_id) else {
                     return;
                 };
+                // A web-only session never went through editor_install,
+                // which normally creates the tab's editor.
+                if !state.web.is_empty() && !restored.is_empty() {
+                    app.tabs[tab_ix]
+                        .code
+                        .get_or_insert_with(|| Box::new(TabCode::new()));
+                }
                 let Some(code) = app.tabs[tab_ix].code.as_deref_mut() else {
                     return;
                 };
-                let restored: Vec<BufferId> = opened.iter().map(|(_, id)| *id).collect();
                 // Merged into what the tab has now, not written over it: a
                 // file opened, or a split made, while these were loading stays.
                 let untouched = code.restore_groups(
@@ -3376,11 +3432,34 @@ impl Tty7App {
             }
             // Only files on the window's own machine: an SFTP buffer's host
             // is a connection that will not exist next launch.
-            let group = |ids: &[BufferId], front: usize| -> (Vec<PathBuf>, usize) {
+            let mut web = Vec::new();
+            let mut left_web = std::collections::HashMap::new();
+            let mut group = |ids: &[BufferId], front: usize, right: bool| {
                 let mut files = Vec::new();
                 let mut active = 0;
+                // Places taken in the strip as it will be put back.
+                let mut at = 0;
                 for (pos, id) in ids.iter().enumerate() {
                     let Some(f) = self.buffer(*id) else { continue };
+                    if let Some(tab) = &f.web {
+                        if let Some(url) = tab.recorded() {
+                            let shared = if right {
+                                left_web.get(id).copied()
+                            } else {
+                                left_web.insert(*id, web.len());
+                                None
+                            };
+                            web.push(editor_session::WebRecord {
+                                shared,
+                                url,
+                                at,
+                                right,
+                                front: pos == front,
+                            });
+                            at += 1;
+                        }
+                        continue;
+                    }
                     if f.untitled.is_some() || f.host.id() != spawn_host {
                         continue;
                     }
@@ -3388,17 +3467,22 @@ impl Tty7App {
                         active = files.len();
                     }
                     files.push(f.path.clone());
+                    at += 1;
                 }
                 (files, active)
             };
             let sides = code.sides();
-            let (files, active) = group(&sides[0].files, sides[0].active);
-            let split = sides.get(1).and_then(|right| {
-                let (files, active) = group(&right.files, right.active);
-                (!files.is_empty()).then_some(editor_session::SplitEditor {
+            let (files, active) = group(&sides[0].files, sides[0].active, false);
+            let right = sides.get(1).map(|right| {
+                let (files, active) = group(&right.files, right.active, true);
+                (files, active, right.focused)
+            });
+            let split = right.and_then(|(files, active, focused)| {
+                let kept = !files.is_empty() || web.iter().any(|tab| tab.right);
+                kept.then_some(editor_session::SplitEditor {
                     files,
                     active,
-                    focused: right.focused,
+                    focused,
                 })
             });
             let state = TabEditor {
@@ -3406,6 +3490,7 @@ impl Tty7App {
                 active,
                 visible: code.visible,
                 split,
+                web,
             };
             if self.editor.recorded.get(&tab_id) != Some(&state) {
                 changed.push((tab_id, state));
@@ -3568,7 +3653,7 @@ impl Tty7App {
     ) -> AnyElement {
         match id.and_then(|id| self.buffer(id)) {
             None => self.render_editor_empty(cx).into_any_element(),
-            Some(f) if f.preview && f.offers_page() => self.render_editor_page(f, slot, cx),
+            Some(f) if f.is_page() => self.render_editor_page(f, slot, cx),
             Some(OpenFile {
                 preview: true,
                 preview_doc: Some(doc),
@@ -3663,7 +3748,9 @@ impl Tty7App {
             .into_iter()
             .filter_map(|(pos, id)| {
                 let f = self.buffer(id)?;
-                let tip = if f.untitled.is_some() {
+                let tip = if let Some(web) = &f.web {
+                    web::address::without_userinfo(&web.url)
+                } else if f.untitled.is_some() {
                     f.label().to_string()
                 } else {
                     f.path.display().to_string()

@@ -1740,6 +1740,7 @@ mod tests {
             active: 1,
             visible: true,
             split: None,
+            web: Vec::new(),
         };
         let (_, views) = restore(&app, &mut vcx, state);
         let held: Vec<bool> = views

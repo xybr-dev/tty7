@@ -658,6 +658,29 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::LinkDirOutsideTree => {
             "{path} — 別のマシン上にあり、ファイルパネルで開いているどのフォルダにも含まれていません"
         }
+        L10nKey::OpenLinksWith => "リンクを開くアプリケーション",
+        L10nKey::SettingsOpenLinksDesc => "{modifier} + クリックで Web リンクをここで開きます",
+        L10nKey::SettingsOpenLinksTab => "tty7 のタブ",
+        L10nKey::SettingsOpenLinksBrowser => "ブラウザ",
+        L10nKey::SettingsSearchOpenLinksWithKeywords => {
+            "リンク ウェブ ブラウザ 開く タブ link url web"
+        }
+        L10nKey::ClearWebData => "Web タブのデータを消去",
+        L10nKey::ClearWebDataDesc => "Web タブが保存した Cookie、ログイン状態、キャッシュ",
+        L10nKey::SettingsSearchClearWebDataKeywords => {
+            "web cookie キャッシュ ログアウト 消去 閲覧データ clear"
+        }
+        L10nKey::WebDataCleared => "Web タブのデータを消去しました",
+        L10nKey::WebDataNotCleared => "Web タブのデータを消去できませんでした",
+        L10nKey::WebDataNeedsTab => "Web タブを開いてから、データを消去してください",
+        L10nKey::WebDownloadRefused => {
+            "Web タブではダウンロードできません。「ブラウザで開く」を使ってください。"
+        }
+        L10nKey::WebBack => "戻る",
+        L10nKey::WebForward => "進む",
+        L10nKey::WebStop => "読み込みを中止",
+        L10nKey::WebCopyAddress => "アドレスをコピー",
+        L10nKey::WebNotSecure => "保護されていません",
         L10nKey::OpenFilesWith => "ファイルを開くアプリケーション",
         L10nKey::SettingsOpenFilesWithDesc => "{path}、{line}、{column} を使用。空欄ならデフォルト",
         L10nKey::SettingsBellModeOff => "オフ",

@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Web links open in a tty7 tab** — on Windows, Ctrl+click on an `http` or
+  `https` link in the terminal, or opening a port from the Info panel, shows it
+  in an editor tab with back, forward, reload, the address and Open in Browser.
+  Sign-ins are kept in tty7's own profile (**Clear Web Tab Data** empties it);
+  downloads and permission requests are refused. **Settings → Terminal → Links → Open
+  links with** brings back the default browser.
+
 - **HTML files can be shown as pages** — on Windows, **Open as Page** in the
   file tree and the editor's file menus, or the status bar's Preview button,
   shows a local HTML file in the editor tab. It reloads when the file is saved

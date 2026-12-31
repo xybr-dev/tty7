@@ -189,6 +189,26 @@ A picture is only ever shown: tty7 never writes to it. One that changes on disk
 is reloaded, except over SFTP, where changes are not watched. Pictures over 32 MB or 50 megapixels are not shown, and past 4 MB
 a picture needs its usual extension to be read at all.
 
+### PDFs
+
+PDFs open in the same panel, all their pages in one scroll. Like pictures they
+are recognised by their content.
+
+A PDF starts fitted to the panel's width, never enlarged past 200%. The status
+bar shows the page you are on and the page count, the file size and the zoom,
+with the same buttons as for pictures; **Fit** fits the width. Click the page
+number to jump to a page. The wheel scrolls, <kbd>Ctrl</kbd>+scroll zooms and
+dragging moves the page; with the pages focused, the arrow keys, <kbd>Page
+Up</kbd>, <kbd>Page Down</kbd>, <kbd>Home</kbd> and <kbd>End</kbd> move around
+too.
+
+A PDF is only ever shown. One that changes on disk, such as a LaTeX build, is
+reloaded at the same page and zoom once it is complete; SFTP files are not
+watched. PDFs over 128 MB are not shown, and past 4 MB a PDF needs the `.pdf`
+extension to be read at all. A damaged or password-protected PDF is handed to
+the desktop instead. There is no text selection, search or links yet. A page
+that takes more than 15 seconds to draw is given up on.
+
 ### Where it opens
 
 The editor docks beside the terminal, taking half the space between the sidebar

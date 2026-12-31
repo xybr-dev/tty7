@@ -128,6 +128,11 @@ plist = "1"
 # gpui's own clipboard code, so pinning it here adds no new native code.
 image = "0.25"
 
+# PDF tabs in the code editor (`ui::code_editor::media::pdf`). Pure Rust; its
+# default features embed the standard fonts and CMaps a PDF may rely on without
+# carrying them.
+hayro = "0.10"
+
 # HTTP client for the startup update check (`core::update`): one GET to the
 # GitHub releases API to see if a newer version has shipped. `reqwest_client`
 # wraps Zed's `zed-reqwest` fork behind gpui's `http_client` trait (re-exported

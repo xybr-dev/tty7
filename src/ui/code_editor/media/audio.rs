@@ -1247,9 +1247,9 @@ mod tests {
         toggle(&view, &mut vcx);
         wait(&mut vcx, |vcx| {
             tick(vcx);
-            !playing(&view, vcx)
+            problem(&view, vcx) == Some(L10nKey::EditorAudioNoDevice)
         });
-        assert_eq!(problem(&view, &mut vcx), Some(L10nKey::EditorAudioNoDevice));
+        assert!(!playing(&view, &mut vcx));
 
         speaker.room(|r| r.refuses = false);
         toggle(&view, &mut vcx);
@@ -1259,9 +1259,9 @@ mod tests {
         speaker.room(|r| r.unplugged = true);
         wait(&mut vcx, |vcx| {
             tick(vcx);
-            !playing(&view, vcx)
+            problem(&view, vcx) == Some(L10nKey::EditorAudioNoDevice)
         });
-        assert_eq!(problem(&view, &mut vcx), Some(L10nKey::EditorAudioNoDevice));
+        assert!(!playing(&view, &mut vcx));
         assert!((at(&view, &mut vcx) - 4.).abs() < 0.01);
 
         // The next play opens a device afresh.

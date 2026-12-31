@@ -20,7 +20,7 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::slider::{Slider, SliderEvent, SliderState};
 use gpui_component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 
-use self::player::{Bytes, Player, Refusal, Session, Status, Stream};
+use self::player::{Bytes, Player, Session, Status, Stream};
 use super::{Info, Kind, Media, MediaView, Mode, Opened, PictureCache, Sniffed, State};
 use crate::ui::i18n::{L10nKey, t};
 
@@ -160,24 +160,53 @@ fn boxes(mut bytes: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
 }
 
 /// Whether an MP4 has a sound track and no video: one with both is a film, and
-/// stays with whatever plays films.
+/// stays with whatever plays films. So does one whose tables claim more than
+/// they hold: the decoder makes room for the claim, and running out of memory
+/// is not a panic it could be caught in.
 fn is_sound_only_mp4(bytes: &[u8]) -> bool {
     fn inside<'a>(bytes: &'a [u8], name: &'static [u8]) -> impl Iterator<Item = &'a [u8]> {
         boxes(bytes).filter(move |b| b.0 == name).map(|b| b.1)
     }
     let mut sound = false;
-    for handler in inside(bytes, b"moov")
+    for media in inside(bytes, b"moov")
         .flat_map(|moov| inside(moov, b"trak"))
         .flat_map(|trak| inside(trak, b"mdia"))
-        .flat_map(|mdia| inside(mdia, b"hdlr"))
     {
-        match handler.get(8..12) {
-            Some(b"vide") => return false,
-            Some(b"soun") => sound = true,
-            _ => {}
+        for handler in inside(media, b"hdlr") {
+            match handler.get(8..12) {
+                Some(b"vide") => return false,
+                Some(b"soun") => sound = true,
+                _ => {}
+            }
+        }
+        let mut tables = inside(media, b"minf")
+            .flat_map(|minf| inside(minf, b"stbl"))
+            .flat_map(boxes);
+        if !tables.all(|(name, table)| table_fits(name, table)) {
+            return false;
         }
     }
     sound
+}
+
+/// Whether a sample table is as long as its entry count says.
+fn table_fits(name: &[u8], table: &[u8]) -> bool {
+    // Where the count is, and how long an entry.
+    let (at, entry) = match name {
+        // One size for every sample needs no entries.
+        b"stsz" if table.get(4..8) != Some(&[0; 4]) => return true,
+        b"stsz" => (8, 4),
+        b"stco" => (4, 4),
+        b"stts" | b"co64" => (4, 8),
+        b"stsc" => (4, 12),
+        _ => return true,
+    };
+    table
+        .get(at..)
+        .and_then(|rest| rest.split_first_chunk::<4>())
+        .is_some_and(|(count, entries)| {
+            u64::from(u32::from_be_bytes(*count)) * entry <= entries.len() as u64
+        })
 }
 
 /// An audio file, ready to play: the compressed bytes, decoded as they go.
@@ -212,10 +241,10 @@ pub(super) fn read(bytes: Vec<u8>, decode: bool) -> Sniffed {
     let data = Bytes(Arc::new(bytes));
     let opened = std::panic::catch_unwind(|| {
         Stream::open(data.clone(), extension)?;
-        Ok(player::duration(data.clone(), extension))
+        Some(player::duration(data.clone(), extension))
     });
     match opened {
-        Ok(Ok(duration)) => Sniffed::Media(Opened {
+        Ok(Some(duration)) => Sniffed::Media(Opened {
             info,
             media: Some(Media::Audio(Track {
                 data,
@@ -223,8 +252,7 @@ pub(super) fn read(bytes: Vec<u8>, decode: bool) -> Sniffed {
                 duration,
             })),
         }),
-        Ok(Err(Refusal::Unsupported)) => Sniffed::Other(Arc::unwrap_or_clone(data.0)),
-        Ok(Err(Refusal::Damaged)) | Err(_) => Sniffed::Unreadable,
+        Ok(None) | Err(_) => Sniffed::Unreadable,
     }
 }
 
@@ -328,6 +356,8 @@ impl MediaView {
     /// New content: a place that is no longer inside it goes back to the
     /// start.
     pub(super) fn audio_install(&mut self, track: &Track) {
+        // One stopped by another file still has its place to hand over.
+        self.audio_settle();
         let Some(view) = self.audio_mut() else {
             return;
         };
@@ -371,8 +401,8 @@ impl MediaView {
         };
         view.position = playing.session.position();
         match playing.session.status() {
-            // Stopped from outside: another file started.
-            Status::Playing => {}
+            // By another file starting.
+            Status::Stopped | Status::Playing => {}
             Status::Ended => {
                 view.ended = true;
                 view.position = length.unwrap_or(view.position);
@@ -430,7 +460,7 @@ impl MediaView {
         true
     }
 
-    pub(in crate::ui::code_editor) fn audio_toggle(&mut self, cx: &mut Context<Self>) {
+    fn audio_toggle(&mut self, cx: &mut Context<Self>) {
         self.audio_settle();
         let position = self.audio_position();
         let Some(view) = self.audio_mut() else {
@@ -467,7 +497,7 @@ impl MediaView {
     pub(super) fn audio_key(
         &mut self,
         event: &KeyDownEvent,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // A chord belongs to the app.
@@ -476,6 +506,8 @@ impl MediaView {
         }
         let at = self.audio_position();
         match event.keystroke.key.as_str() {
+            // The play button, tabbed to, answers to space itself.
+            "space" if !self.focus.is_focused(window) => return,
             "space" if !event.is_held => self.audio_toggle(cx),
             "space" => {}
             "left" => self.audio_seek(at.saturating_sub(SKIP), cx),
@@ -490,8 +522,7 @@ impl MediaView {
         &mut self,
         cx: &mut Context<Self>,
     ) -> Option<(Entity<SliderState>, Entity<SliderState>)> {
-        self.audio()?;
-        if self.audio().is_some_and(|v| v.bars.is_none()) {
+        if self.audio()?.bars.is_none() {
             let seek = cx.new(|_| SliderState::new().max(SEEK_STEPS).step(1.));
             let volume = cx.new(|_| SliderState::new().max(1.).step(0.01));
             let on_seek = cx.subscribe(&seek, |this: &mut Self, _, event, cx| {
@@ -537,9 +568,8 @@ impl MediaView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        self.track()?;
-        let (seek, volume) = self.audio_bars(cx)?;
         let length = self.track()?.duration;
+        let (seek, volume) = self.audio_bars(cx)?;
         let playing = self.audio_playing();
         let view = self.audio()?;
         let at = view.scrub.unwrap_or_else(|| self.audio_position());
@@ -847,6 +877,30 @@ mod tests {
     }
 
     #[test]
+    fn a_table_claiming_more_than_it_holds_is_refused() {
+        let count = |n: u32| n.to_be_bytes();
+        for (name, at, entry) in [
+            (b"stsz", 8, 4),
+            (b"stco", 4, 4),
+            (b"stts", 4, 8),
+            (b"co64", 4, 8),
+            (b"stsc", 4, 12),
+        ] {
+            let mut table = vec![0; at];
+            table.extend(count(2));
+            table.resize(at + 4 + 2 * entry, 0);
+            assert!(table_fits(name, &table));
+            table[at..at + 4].copy_from_slice(&count(u32::MAX));
+            assert!(!table_fits(name, &table));
+            assert!(!table_fits(name, &table[..at]));
+        }
+        let mut same_size = count(0).to_vec();
+        same_size.extend(count(512));
+        same_size.extend(count(u32::MAX));
+        assert!(table_fits(b"stsz", &same_size));
+    }
+
+    #[test]
     fn a_damaged_file_is_not_opened_and_only_a_name_earns_the_larger_limit() {
         let mut cut = wav(1);
         cut.truncate(20);
@@ -1102,6 +1156,69 @@ mod tests {
         assert_eq!(at(&view, &mut vcx), 20.);
     }
 
+    /// It clicks when space comes up; the pane must not have answered already.
+    #[gpui::test]
+    fn space_on_the_play_button_is_left_to_the_button(cx: &mut TestAppContext) {
+        let (_dir, _file, _app, mut vcx, view, _speaker) = start(cx, 10);
+        settle(&mut vcx);
+        let space = KeyDownEvent {
+            keystroke: gpui::Keystroke::parse("space").unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        };
+        let press = |vcx: &mut VisualTestContext| {
+            view.update_in(vcx, |v, window, cx| v.audio_key(&space, window, cx));
+            playing(&view, vcx)
+        };
+        let button = vcx.update(|window, cx| {
+            let button = cx.focus_handle();
+            button.focus(window, cx);
+            button
+        });
+        assert!(!press(&mut vcx));
+        drop(button);
+        view.update_in(&mut vcx, |v, window, cx| v.focus.focus(window, cx));
+        assert!(press(&mut vcx));
+    }
+
+    #[gpui::test]
+    fn a_shorter_file_does_not_inherit_the_old_place(cx: &mut TestAppContext) {
+        let (_dir, _file, _app, mut vcx, view, speaker) = start(cx, 10);
+        toggle(&view, &mut vcx);
+        speaker.voice(1, &mut vcx);
+        speaker.pull(1, 6.);
+        // Another file starts, and the reload lands before the next tick.
+        vcx.update(|_, cx| {
+            audio_player(cx).play(Bytes(Arc::new(wav(1))), "wav", Duration::ZERO);
+        });
+        let Sniffed::Media(opened) = read(wav(2), true) else {
+            panic!("audio");
+        };
+        view.update_in(&mut vcx, |v, window, cx| v.take(opened, window, cx));
+        tick(&mut vcx);
+        assert_eq!(at(&view, &mut vcx), 0.);
+    }
+
+    #[gpui::test]
+    fn closing_during_a_reload_still_stops_it(cx: &mut TestAppContext) {
+        let (_dir, _file, app, mut vcx, view, _speaker) = start(cx, 10);
+        let id: BufferId = app.read_with(&vcx, |app, _| app.active_buffer().unwrap().id());
+        // The read's answer is left waiting while it is played and closed.
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.editor_reload_from_disk(id, window, cx)
+        });
+        view.update(&mut vcx, |v, cx| v.audio_toggle(cx));
+        let session = view.read_with(&vcx, |v, _| {
+            v.audio().unwrap().playing.as_ref().unwrap().session.clone()
+        });
+        drop(view);
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.editor_close_file(0, window, cx)
+        });
+        settle(&mut vcx);
+        assert_eq!(session.status(), Status::Stopped);
+    }
+
     #[gpui::test]
     fn the_seek_bar_seeks_on_a_click(cx: &mut TestAppContext) {
         let (_dir, _file, _app, mut vcx, view, speaker) = start(cx, 100);
@@ -1110,8 +1227,12 @@ mod tests {
             v.audio().unwrap().bars.as_ref().unwrap().seek.clone()
         });
         seek.update(&mut vcx, |_, cx| {
-            cx.emit(SliderEvent::Change((SEEK_STEPS / 2.).into()));
-            cx.emit(SliderEvent::Release((SEEK_STEPS / 4.).into()));
+            cx.emit(SliderEvent::Change((SEEK_STEPS / 2.).into()))
+        });
+        vcx.run_until_parked();
+        assert_eq!(at(&view, &mut vcx), 0., "still being dragged");
+        seek.update(&mut vcx, |_, cx| {
+            cx.emit(SliderEvent::Release((SEEK_STEPS / 4.).into()))
         });
         vcx.run_until_parked();
         assert_eq!(at(&view, &mut vcx), 25.);
@@ -1206,6 +1327,21 @@ mod tests {
         });
         assert!((at(&view, &mut vcx) - 3.).abs() < 0.01);
         assert!(!playing(&view, &mut vcx));
+    }
+
+    #[gpui::test]
+    fn one_that_ends_out_of_sight_is_let_go_of(cx: &mut TestAppContext) {
+        let (_dir, _file, app, mut vcx, view, speaker) = start(cx, 2);
+        vcx.update(|_, cx| cx.default_global::<PictureCache>().budget = 0);
+        toggle(&view, &mut vcx);
+        speaker.voice(1, &mut vcx);
+        let (_other_dir, picture) = fixture("shot.png", &png(8));
+        open(&app, &mut vcx, &picture);
+        settle(&mut vcx);
+        speaker.pull(1, 5.);
+        tick(&mut vcx);
+        assert_eq!(view.read_with(&vcx, |v, _| v.held_bytes()), None);
+        assert_eq!(at(&view, &mut vcx), 2.);
     }
 
     #[gpui::test]

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{CODEC_TYPE_NULL, Decoder, DecoderOptions};
-use symphonia::core::errors::Error;
+use symphonia::core::errors::{Error, SeekErrorKind};
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
@@ -37,14 +37,6 @@ impl AsRef<[u8]> for Bytes {
     }
 }
 
-/// Why a file cannot be decoded.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum Refusal {
-    /// Sound in a codec there is no decoder for.
-    Unsupported,
-    Damaged,
-}
-
 /// A file being decoded, one packet at a time.
 pub(super) struct Stream {
     reader: Box<dyn FormatReader>,
@@ -61,7 +53,7 @@ pub(super) struct Stream {
     from: u64,
 }
 
-fn reader(data: Bytes, extension: &str) -> Result<Box<dyn FormatReader>, Refusal> {
+fn reader(data: Bytes, extension: &str) -> Option<Box<dyn FormatReader>> {
     let source = MediaSourceStream::new(Box::new(Cursor::new(data)), Default::default());
     let mut hint = Hint::new();
     hint.with_extension(extension);
@@ -72,28 +64,24 @@ fn reader(data: Bytes, extension: &str) -> Result<Box<dyn FormatReader>, Refusal
             &FormatOptions::default(),
             &MetadataOptions::default(),
         )
+        .ok()
         .map(|probed| probed.format)
-        .map_err(|_| Refusal::Damaged)
 }
 
 impl Stream {
     /// Opens `data` and decodes its first packet, so a file that opens has
-    /// sound in it.
-    pub(super) fn open(data: Bytes, extension: &str) -> Result<Self, Refusal> {
+    /// sound in it. `None` for one that is damaged or in an unknown codec.
+    pub(super) fn open(data: Bytes, extension: &str) -> Option<Self> {
         let reader = reader(data, extension)?;
         let codecs = symphonia::default::get_codecs();
-        let track = reader
-            .tracks()
-            .iter()
-            .find(|t| {
-                t.codec_params.codec != CODEC_TYPE_NULL
-                    && codecs.get_codec(t.codec_params.codec).is_some()
-            })
-            .ok_or(Refusal::Unsupported)?;
+        let track = reader.tracks().iter().find(|t| {
+            t.codec_params.codec != CODEC_TYPE_NULL
+                && codecs.get_codec(t.codec_params.codec).is_some()
+        })?;
         let decoder = codecs
             .make(&track.codec_params, &DecoderOptions::default())
-            .map_err(|_| Refusal::Unsupported)?;
-        let rate = track.codec_params.sample_rate.ok_or(Refusal::Damaged)?;
+            .ok()?;
+        let rate = track.codec_params.sample_rate?;
         let time_base = track
             .codec_params
             .time_base
@@ -109,18 +97,17 @@ impl Stream {
             rate,
             from: 0,
         };
-        if !stream.fill() {
-            return Err(Refusal::Damaged);
-        }
-        Ok(stream)
+        matches!(stream.fill(), Ok(true)).then_some(stream)
     }
 
     /// Decodes on to the next packet that has something to play. `false` at
-    /// the end, which is also where a file that cannot be read further ends.
-    fn fill(&mut self) -> bool {
+    /// the end, which is also where a file cut short ends.
+    fn fill(&mut self) -> Result<bool, Error> {
         loop {
-            let Ok(packet) = self.reader.next_packet() else {
-                return false;
+            let packet = match self.reader.next_packet() {
+                Ok(packet) => packet,
+                Err(e) if is_end(&e) => return Ok(false),
+                Err(e) => return Err(e),
             };
             if packet.track_id() != self.track {
                 continue;
@@ -129,7 +116,7 @@ impl Stream {
                 Ok(decoded) => decoded,
                 // One bad packet is skipped, as players do.
                 Err(Error::DecodeError(_)) => continue,
-                Err(_) => return false,
+                Err(e) => return Err(e),
             };
             let spec = *decoded.spec();
             let channels = spec.channels.count();
@@ -148,27 +135,40 @@ impl Stream {
             self.at = skip * channels;
             self.channels = channels as u16;
             self.rate = spec.rate;
-            return true;
+            return Ok(true);
         }
     }
 
     /// Moves to `to`. `false` when there is nothing left to play from there.
-    pub(super) fn seek(&mut self, to: Duration) -> bool {
+    pub(super) fn seek(&mut self, to: Duration) -> Result<bool, Error> {
         if to.is_zero() {
-            return true;
+            return Ok(true);
         }
         let target = SeekTo::Time {
             time: to.into(),
             track_id: Some(self.track),
         };
-        let Ok(seeked) = self.reader.seek(SeekMode::Accurate, target) else {
-            return false;
+        let seeked = match self.reader.seek(SeekMode::Accurate, target) {
+            Ok(seeked) => seeked,
+            Err(e) if is_end(&e) => return Ok(false),
+            Err(e) => return Err(e),
         };
         self.decoder.reset();
         self.from = seeked.required_ts;
         self.buffer.clear();
         self.at = 0;
         self.fill()
+    }
+}
+
+/// Whether `e` is how a reader says there is no more, rather than a failure.
+/// `ResetRequired` is another song chained on after the first.
+fn is_end(e: &Error) -> bool {
+    match e {
+        Error::IoError(e) => e.kind() == std::io::ErrorKind::UnexpectedEof,
+        Error::SeekError(e) => matches!(e, SeekErrorKind::OutOfRange),
+        Error::ResetRequired => true,
+        _ => false,
     }
 }
 
@@ -181,7 +181,7 @@ fn seconds(base: TimeBase, ts: u64) -> f64 {
 /// ADTS streams say so unreliably or not at all, so their packets are counted;
 /// only the headers are read for that.
 pub(super) fn duration(data: Bytes, extension: &str) -> Option<Duration> {
-    let mut reader = reader(data, extension).ok()?;
+    let mut reader = reader(data, extension)?;
     let codecs = symphonia::default::get_codecs();
     let track = reader
         .tracks()
@@ -216,6 +216,8 @@ pub(super) enum Status {
     NoDevice = 2,
     /// The decoder failed or panicked.
     Broken = 3,
+    /// Paused, closed, moved or overtaken by another.
+    Stopped = 4,
 }
 
 /// One stretch of playing, shared by the view that asked for it and the thread
@@ -224,7 +226,6 @@ pub(super) enum Status {
 pub(super) struct Session {
     position_us: AtomicU64,
     status: AtomicU8,
-    stopped: AtomicBool,
     #[cfg(test)]
     pub(super) sabotage: AtomicBool,
 }
@@ -244,7 +245,8 @@ impl Session {
             0 => Status::Playing,
             1 => Status::Ended,
             2 => Status::NoDevice,
-            _ => Status::Broken,
+            3 => Status::Broken,
+            _ => Status::Stopped,
         }
     }
 
@@ -259,15 +261,11 @@ impl Session {
     }
 
     pub(super) fn stop(&self) {
-        self.stopped.store(true, Ordering::SeqCst);
-    }
-
-    pub(super) fn stopped(&self) -> bool {
-        self.stopped.load(Ordering::SeqCst)
+        self.finish(Status::Stopped);
     }
 
     pub(super) fn live(&self) -> bool {
-        !self.stopped() && self.status() == Status::Playing
+        self.status() == Status::Playing
     }
 }
 
@@ -300,9 +298,14 @@ impl Iterator for Voice {
                 stream.fill()
             }));
             match more {
-                Ok(true) => {}
-                Ok(false) => {
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => {
                     self.session.finish(Status::Ended);
+                    return None;
+                }
+                Ok(Err(e)) => {
+                    log::warn!("editor: audio stopped decoding: {e}");
+                    self.session.finish(Status::Broken);
                     return None;
                 }
                 Err(_) => {
@@ -410,7 +413,7 @@ struct Job {
 
 /// The way to the audio thread, which ends when this is dropped.
 pub(super) struct Player {
-    jobs: Option<mpsc::Sender<Job>>,
+    jobs: mpsc::Sender<Job>,
     /// The session started last: starting another stops it.
     current: Weak<Session>,
     /// An `f32`'s bits, one setting for the app's run.
@@ -430,11 +433,12 @@ impl Player {
         let (jobs, queue) = mpsc::channel();
         let volume = Arc::new(AtomicU32::new(1f32.to_bits()));
         let shared = volume.clone();
-        let thread = std::thread::Builder::new()
+        // Without the thread there is nobody to receive, so every send fails.
+        let _ = std::thread::Builder::new()
             .name("tty7-audio".into())
             .spawn(move || run(queue, open, idle, shared));
         Self {
-            jobs: thread.is_ok().then_some(jobs),
+            jobs,
             current: Weak::new(),
             volume,
         }
@@ -458,11 +462,7 @@ impl Player {
             from,
             session: session.clone(),
         };
-        if self
-            .jobs
-            .as_ref()
-            .is_none_or(|jobs| jobs.send(job).is_err())
-        {
+        if self.jobs.send(job).is_err() {
             session.finish(Status::NoDevice);
         }
         session
@@ -506,9 +506,8 @@ fn run(jobs: mpsc::Receiver<Job>, mut open: Opener, idle: Duration, volume: Arc<
         if let Some(job) = job.filter(|job| job.session.live()) {
             let session = job.session.clone();
             let voice = catch_unwind(AssertUnwindSafe(|| {
-                let mut stream =
-                    Stream::open(job.data, job.extension).map_err(|_| Status::Broken)?;
-                if !stream.seek(job.from) {
+                let mut stream = Stream::open(job.data, job.extension).ok_or(Status::Broken)?;
+                if !stream.seek(job.from).map_err(|_| Status::Broken)? {
                     return Err(Status::Ended);
                 }
                 Ok(Voice {

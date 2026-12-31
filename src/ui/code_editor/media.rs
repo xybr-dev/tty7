@@ -941,9 +941,6 @@ impl Tty7App {
         cx: &mut Context<Self>,
     ) {
         let view = cx.new(|cx| MediaView::new(opened, cx));
-        if let Some(name) = self.buffer(id).map(OpenFile::label) {
-            view.update(cx, |view, cx| view.audio_named(name, cx));
-        }
         cx.default_global::<PictureCache>()
             .recent
             .insert(0, view.downgrade());
@@ -953,6 +950,10 @@ impl Tty7App {
             // The file changed while it was playing, and it has stopped.
             if view.update(cx, |view, _| view.audio_take_reload()) {
                 this.editor_media_read(id, window, cx);
+            }
+            // Playing kept it from being evicted, wherever it was.
+            if view.read(cx).is_audio() && !view.read(cx).audio_playing() {
+                enforce_budget(Some(window), cx);
             }
             cx.notify();
         });
@@ -1025,7 +1026,9 @@ impl Tty7App {
         }
         for (id, view) in shown {
             // A rename moves the buffer's path under the view.
-            if let Some(name) = self.buffer(id).map(OpenFile::label) {
+            if view.read(cx).is_audio()
+                && let Some(name) = self.buffer(id).map(OpenFile::label)
+            {
                 view.update(cx, |view, cx| view.audio_named(name, cx));
             }
             if matches!(view.read(cx).state, State::Unloaded) {
@@ -1070,6 +1073,11 @@ impl Tty7App {
             },
             move |app, result, window, cx| {
                 let Some(f) = app.buffer_mut(id) else {
+                    return;
+                };
+                // Not held while reading: closing the file has to be the end
+                // of the view, which is what stops its audio.
+                let Some(view) = f.media.clone() else {
                     return;
                 };
                 match result {
